@@ -16,7 +16,8 @@ const DEFAULT_MAX_DIFF_CHARS: usize = 100_000;
 const DEFAULT_MAX_TOTAL_CHARS: usize = 200_000;
 const DEFAULT_MAX_CONTEXT_CHARS: usize = 100_000;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Config {
     pub model: String,
     pub temperature: f64,
@@ -60,7 +61,7 @@ struct FileConfig {
 }
 
 impl Config {
-    pub fn load(repo_root: &Path, cli: &Cli) -> Result<Self> {
+    pub fn load(repo_root: Option<&Path>, cli: &Cli) -> Result<Self> {
         let mut config = Config::default();
 
         if let Some(dir) = global_config_dir() {
@@ -80,15 +81,16 @@ impl Config {
             }
         }
 
-        for name in [".gcm.json", ".commit-message.json"] {
-            if let Some(file) = worktree::open_regular(repo_root, Path::new(name))
-                .with_context(|| format!("failed to open {name}"))?
-            {
-                config.apply_file(read_config(file, &repo_root.join(name))?);
-                break;
+        if let Some(repo_root) = repo_root {
+            for name in [".gcm.json", ".commit-message.json"] {
+                if let Some(file) = worktree::open_regular(repo_root, Path::new(name))
+                    .with_context(|| format!("failed to open {name}"))?
+                {
+                    config.apply_file(read_config(file, &repo_root.join(name))?);
+                    break;
+                }
             }
         }
-
         config.apply_cli(cli);
         config.validate()?;
         Ok(config)
@@ -134,7 +136,7 @@ impl Config {
         if let Some(value) = cli.max_tokens {
             self.max_tokens = value;
         }
-        if cli.conventional {
+        if cli.conventional || cli.kind.is_some() || cli.scope.is_some() {
             self.conventional = true;
         } else if cli.no_conventional {
             self.conventional = false;

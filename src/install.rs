@@ -9,7 +9,27 @@ use serde_json::Value;
 
 use crate::cli;
 
-pub fn run(command: cli::Command) -> Result<()> {
+pub fn check() -> Result<()> {
+    let latest: Value = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .user_agent("gcm")
+        .build()?
+        .get("https://api.github.com/repos/sanjay-np/gcm/releases/latest")
+        .send()?
+        .error_for_status()?
+        .json()?;
+    let tag = latest["tag_name"].as_str().context("release missing tag")?;
+    let current = semver::Version::parse(cli::VERSION.trim_start_matches('v'))?;
+    let available = semver::Version::parse(tag.trim_start_matches('v'))?;
+    if available > current {
+        println!("gcm {available} available (installed {current}). Run `gcm update` to install.");
+    } else {
+        println!("gcm {current} is up to date (latest release {available}).");
+    }
+    Ok(())
+}
+
+pub fn run(update_local: Option<bool>) -> Result<()> {
     // Target the running executable, even with a custom Cargo install root.
     let exe = env::current_exe()?.canonicalize()?;
     let dir = exe.parent().context("missing installation directory")?;
@@ -17,9 +37,9 @@ pub fn run(command: cli::Command) -> Result<()> {
     if exe.file_name().is_some_and(|name| name == "gcm")
         && fs::read_to_string(&marker).is_ok_and(|id| id.trim() == "sanjay-np/gcm")
     {
-        match command {
-            cli::Command::Update { local: true } => bail!("--local only applies to Cargo installs"),
-            cli::Command::Update { local: false } => {
+        match update_local {
+            Some(true) => bail!("--local only applies to Cargo installs"),
+            Some(false) => {
                 let status = Command::new("sh")
                     .args(["-c", include_str!("../install.sh")])
                     .env("GCM_INSTALL_DIR", dir)
@@ -29,7 +49,7 @@ pub fn run(command: cli::Command) -> Result<()> {
                     bail!("release update failed ({status})");
                 }
             }
-            cli::Command::Uninstall => {
+            None => {
                 fs::remove_file(&exe)
                     .with_context(|| format!("failed to remove {}", exe.display()))?;
                 fs::remove_file(marker).context("failed to remove the release marker")?;
@@ -48,8 +68,8 @@ pub fn run(command: cli::Command) -> Result<()> {
     let mut cargo = Command::new("cargo");
     cargo.current_dir(root);
 
-    match command {
-        cli::Command::Update { local } => {
+    match update_local {
+        Some(local) => {
             let path = source
                 .strip_prefix("path+")
                 .and_then(|url| Url::parse(url).ok())
@@ -83,7 +103,7 @@ pub fn run(command: cli::Command) -> Result<()> {
                 .arg(root)
                 .arg("gcm");
         }
-        cli::Command::Uninstall => {
+        None => {
             cargo
                 .args(["uninstall", "--root"])
                 .arg(root)

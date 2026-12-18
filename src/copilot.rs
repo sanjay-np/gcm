@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use crate::cache::Cache;
 use anyhow::{Context, Result, bail};
 use reqwest::blocking::Client;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue, USER_AGENT};
@@ -19,19 +20,22 @@ const TOKEN_URL: &str = "https://api.github.com/copilot_internal/v2/token";
 const DEFAULT_API_BASE: &str = "https://api.githubcopilot.com";
 
 pub struct CopilotClient {
+    cache: Option<Cache>,
     http: Client,
     api_base: String,
     token: String,
+    expires_at: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct TokenResponse {
+    expires_at: Option<u64>,
     token: String,
     #[serde(default)]
     endpoints: Option<Endpoints>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Endpoints {
     #[serde(default)]
     api: Option<String>,
@@ -99,58 +103,75 @@ pub struct Usage {
     pub completion_tokens: u64,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct ModelsResponse {
     #[serde(default)]
     data: Vec<ModelInfo>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct ModelInfo {
     id: String,
     #[serde(default)]
     capabilities: Option<ModelCapabilities>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct ModelCapabilities {
     #[serde(default)]
     limits: Option<ModelLimits>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct ModelLimits {
     #[serde(default)]
     max_prompt_tokens: Option<u64>,
 }
 
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub fn connect(verbose: bool) -> Result<CopilotClient> {
+    connection(verbose, true)
+}
+
+pub fn connection(verbose: bool, cached: bool) -> Result<CopilotClient> {
+    let (oauth, source) = find_oauth_token()?;
+    if verbose {
+        eprintln!("Using Copilot credentials from {source}");
+    }
+    CopilotClient::authenticate(&oauth, verbose, cached)
+        .with_context(|| format!("Copilot authentication failed using {source}"))
+}
+
 impl CopilotClient {
-    pub fn authenticate(oauth_token: &str, verbose: bool) -> Result<Self> {
+    pub fn expired(&self) -> bool {
+        self.expires_at.is_some_and(|t| t <= now() + 30)
+    }
+    fn authenticate(oauth_token: &str, verbose: bool, cached: bool) -> Result<Self> {
         let http = Client::builder()
             .timeout(Duration::from_secs(120))
             .build()
             .context("failed to build HTTP client")?;
 
-        let response = http
-            .get(TOKEN_URL)
-            .headers(token_headers(oauth_token)?)
-            .send()
-            .context("failed to contact the GitHub Copilot token service")?;
-
-        let status = response.status();
-        let body = response.text().unwrap_or_default();
-        if !status.is_success() {
-            let detail = body_preview(&body);
-            if status == reqwest::StatusCode::UNAUTHORIZED {
-                bail!(
-                    "GitHub rejected the Copilot credentials (HTTP 401). Sign in again with the Copilot CLI or set a valid GITHUB_TOKEN.{detail}"
-                );
-            }
-            bail!("failed to obtain a Copilot token (HTTP {status}).{detail}");
-        }
-
-        let token: TokenResponse = serde_json::from_str(&body)
-            .context("the Copilot token service returned an unexpected response")?;
+        let cache = cached.then(|| Cache::new(oauth_token)).flatten();
+        let token: TokenResponse =
+            if let Some(hit) = cache.as_ref().and_then(|c| c.read("session", now() + 30)) {
+                if verbose {
+                    eprintln!("Reusing cached Copilot session");
+                }
+                hit
+            } else {
+                let token = Self::exchange(&http, oauth_token)?;
+                if let (Some(cache), Some(expiry)) = (&cache, token.expires_at) {
+                    cache.write("session", expiry, &token);
+                }
+                token
+            };
         let api_base = token
             .endpoints
             .and_then(|endpoints| endpoints.api)
@@ -162,10 +183,44 @@ impl CopilotClient {
         }
 
         Ok(Self {
+            cache,
             http,
             api_base,
             token: token.token,
+            expires_at: token.expires_at,
         })
+    }
+
+    fn exchange(http: &Client, oauth_token: &str) -> Result<TokenResponse> {
+        let response = http
+            .get(TOKEN_URL)
+            .headers(token_headers(oauth_token)?)
+            .send()
+            .context("failed to contact the GitHub Copilot token service")?;
+
+        let status = response.status();
+        let body = response.text().unwrap_or_default();
+        if !status.is_success() {
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                bail!(
+                    "GitHub rejected the Copilot credentials (HTTP 401). Sign in again with the Copilot CLI or set a valid GITHUB_TOKEN."
+                );
+            }
+            bail!("failed to obtain a Copilot token (HTTP {status}).");
+        }
+
+        serde_json::from_str(&body)
+            .context("the Copilot token service returned an unexpected response")
+    }
+
+    fn check_auth(&self, status: reqwest::StatusCode) -> Result<()> {
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            if let Some(cache) = &self.cache {
+                cache.invalidate();
+            }
+            bail!("Copilot rejected the session. Retry to refresh credentials or run `gcm doctor`");
+        }
+        Ok(())
     }
 
     pub fn list_models(&self) -> Result<Vec<String>> {
@@ -177,7 +232,11 @@ impl CopilotClient {
     }
 
     pub fn model_prompt_limit(&self, model: &str) -> Option<u64> {
-        let models = self.fetch_models().ok()?;
+        let models = self
+            .cache
+            .as_ref()
+            .and_then(|c| c.read("models", now()))
+            .or_else(|| self.fetch_models().ok())?;
         models
             .data
             .into_iter()
@@ -196,6 +255,7 @@ impl CopilotClient {
             .context("failed to contact the Copilot models endpoint")?;
 
         let status = response.status();
+        self.check_auth(status)?;
         let body = response.text().unwrap_or_default();
         if !status.is_success() {
             bail!(
@@ -204,8 +264,12 @@ impl CopilotClient {
             );
         }
 
-        serde_json::from_str(&body)
-            .context("the Copilot models endpoint returned an unexpected response")
+        let models: ModelsResponse = serde_json::from_str(&body)
+            .context("the Copilot models endpoint returned an unexpected response")?;
+        if let Some(cache) = &self.cache {
+            cache.write("models", now() + 600, &models);
+        }
+        Ok(models)
     }
 
     pub fn chat(
@@ -263,6 +327,7 @@ impl CopilotClient {
             .context("failed to contact the Copilot chat endpoint")?;
 
         let status = response.status();
+        self.check_auth(status)?;
         let body = response.text().unwrap_or_default();
         Ok((status, body))
     }

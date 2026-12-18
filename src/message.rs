@@ -21,6 +21,10 @@ pub fn is_conventional(message: &str) -> bool {
     };
 
     // Projects can define their own types beyond feat and fix.
+    valid_type(kind)
+}
+
+pub fn valid_type(kind: &str) -> bool {
     kind.starts_with(char::is_alphabetic)
         && kind
             .chars()
@@ -80,6 +84,50 @@ fn extract_empty_fence(text: &str) -> Option<String> {
 
 fn cleanup(text: &str) -> String {
     text.trim().trim_matches('\n').trim().to_string()
+}
+
+pub fn validate(message: &str, cli: &crate::Cli, conventional: bool) -> anyhow::Result<()> {
+    use anyhow::bail;
+    let message = message.trim();
+    if message.is_empty() {
+        bail!("empty commit message");
+    }
+    if message
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        bail!("unexpected control character in commit message");
+    }
+    if conventional && !is_conventional(message) {
+        bail!(
+            "invalid Conventional Commit. Expected `type: description` or `type(scope): description` and a blank line before any body"
+        );
+    }
+    let subject = message.lines().next().unwrap();
+    let prefix = subject
+        .split_once(": ")
+        .map_or("", |(p, _)| p)
+        .trim_end_matches('!');
+    let (kind, scope) = prefix
+        .split_once('(')
+        .map_or((prefix, None), |(kind, s)| (kind, s.strip_suffix(')')));
+    if let Some(expected) = &cli.kind
+        && kind != expected
+    {
+        bail!("expected commit type {expected}");
+    }
+    if let Some(expected) = &cli.scope
+        && scope != Some(expected.as_str())
+    {
+        bail!("expected commit scope {expected}");
+    }
+    if cli.short && message.lines().count() > 1 {
+        bail!("expected only a subject line");
+    }
+    if cli.detailed && !message.lines().skip(1).any(|line| !line.trim().is_empty()) {
+        bail!("expected a message body");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

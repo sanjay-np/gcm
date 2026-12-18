@@ -4,7 +4,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-use crate::worktree;
+use crate::{privacy, worktree};
 
 const MAX_UNTRACKED_FILE_SIZE: u64 = 1024 * 1024;
 const MAX_CONTEXT_FILE_SIZE: u64 = 512 * 1024;
@@ -23,7 +23,10 @@ pub struct ContextFile {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct ChangeOptions {
+pub struct ChangeOptions<'a> {
+    pub exclude: &'a [String],
+    pub amend: bool,
+    pub max_context_chars: usize,
     pub staged_only: bool,
     pub all: bool,
     pub no_untracked: bool,
@@ -32,11 +35,12 @@ pub struct ChangeOptions {
     pub max_total_chars: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CollectedChanges {
     pub diff: String,
     pub context_files: Vec<ContextFile>,
-    pub file_count: usize,
+    pub paths: Vec<String>,
+    pub omitted: Vec<String>,
     pub staged_only: bool,
 }
 
@@ -97,19 +101,28 @@ impl CommitState {
         })
     }
 
-    pub fn commit(self, root: &Path, message: &str) -> Result<()> {
-        if self != Self::capture(root)? {
+    pub fn verify(&self, root: &Path) -> Result<()> {
+        if *self != Self::capture(root)? {
             bail!(
-                "HEAD or the staged files changed during generation. Review git status and rerun gcm --autocommit"
+                "HEAD or the staged files changed during generation. Review git status and rerun gcm with the original options"
             );
         }
 
+        Ok(())
+    }
+
+    pub fn commit(self, root: &Path, message: &str, amend: bool) -> Result<()> {
+        self.verify(root)?;
         // Pass the entire message as one literal argument. Keep Git's normal
         // hooks, signing settings and diagnostics.
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(root)
-            .args(["commit", "--quiet", "-m", message])
+        let mut git = Command::new("git");
+        git.arg("-C").arg(root).args(["commit", "--quiet"]);
+        if amend {
+            git.args(["--amend", "--only"]);
+        }
+        let status = git
+            .args(["-m", message])
+            .stdout(std::io::stderr())
             .status()
             .context("failed to run git commit")?;
         if !status.success() {
@@ -119,51 +132,200 @@ impl CommitState {
     }
 }
 
-pub fn collect_changes(root: &Path, options: ChangeOptions) -> Result<CollectedChanges> {
-    let staged_only = !options.all
+pub fn collect_changes(root: &Path, options: ChangeOptions<'_>) -> Result<CollectedChanges> {
+    let filter = privacy::Filter::load(root, options.exclude)?;
+    let staged_only = !options.amend
+        && !options.all
         && !run_git(root, &["diff", "--cached", "--name-only", "-z", "--"])?.is_empty();
-    if options.staged_only && !staged_only {
+    if options.staged_only && !options.amend && !staged_only {
         bail!("no staged changes. Stage files with `git add <path>` first");
     }
 
-    let base = if staged_only {
+    let empty_tree = || {
+        run_git(root, &["hash-object", "-t", "tree", "--stdin"]).map(|out| out.trim().to_owned())
+    };
+    let base = if options.amend {
+        let parents = run_git(root, &["log", "-1", "--format=%P", "HEAD", "--"])
+            .context("--amend requires an existing commit")?;
+        match parents.split_whitespace().next() {
+            Some(parent) => parent.to_owned(),
+            None => empty_tree()?,
+        }
+    } else if staged_only {
         "--cached".to_owned()
     } else if has_head(root) {
         "HEAD".to_owned()
     } else {
-        // Compare the working tree to the empty tree even before the first commit.
-        // Command::output closes stdin. Git computes the hash for this repo's format.
-        run_git(root, &["hash-object", "-t", "tree", "--stdin"])?
-            .trim()
-            .to_owned()
+        empty_tree()?
     };
-    let mut diff = run_git(root, &["diff", "--no-color", "--no-ext-diff", &base, "--"])?;
-    if !staged_only && !options.no_untracked {
-        let untracked = untracked_patches(root)?;
-        if !untracked.is_empty() {
-            if !diff.is_empty() && !diff.ends_with('\n') {
-                diff.push('\n');
+
+    let mut args = vec![
+        "--literal-pathspecs",
+        "diff",
+        "--no-renames",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        &base,
+    ];
+    if options.amend {
+        args.push("HEAD");
+    }
+    let mut names = args.clone();
+    names.extend(["--name-status", "-z", "--"]);
+    let paths = list_paths(root, &names)?;
+    let mut changes = CollectedChanges {
+        diff: String::new(),
+        context_files: vec![],
+        paths: vec![],
+        omitted: vec![],
+        staged_only,
+    };
+    let mut tracked = Vec::new();
+    let (pairs, extra) = paths.as_chunks::<2>();
+    if !extra.is_empty() {
+        bail!("unexpected git diff status");
+    }
+    for pair in pairs {
+        if pair[0] == "U" {
+            bail!("resolve merge conflicts before generating a message");
+        }
+        if filter.excluded(&pair[1]) {
+            changes.omitted.push(pair[1].clone());
+        } else {
+            tracked.push((&pair[0], &pair[1]));
+        }
+    }
+    let mut untracked = Vec::new();
+    if !staged_only && !options.no_untracked && !options.amend {
+        for path in list_paths(root, &["ls-files", "--others", "--exclude-standard", "-z"])? {
+            if filter.excluded(&path) {
+                changes.omitted.push(path);
+            } else {
+                untracked.push(path);
             }
-            diff.push_str(&untracked);
         }
     }
 
-    let sections = split_diff_sections(&diff);
-    let file_count = sections.len();
-    let diff = truncate_diff(&sections, options.max_diff_chars, options.max_total_chars);
-
-    let context_files = if options.include_context && file_count > 0 {
-        collect_context(root, &base, staged_only)
-    } else {
-        Vec::new()
+    let mut remaining = tracked.len() + untracked.len();
+    let mut context_left = options.max_context_chars;
+    let mut diff_left = options.max_total_chars;
+    let mut add = |path: &str, patch: &str, modified: bool| {
+        let share = (diff_left / remaining)
+            .max(1)
+            .min(diff_left)
+            .min(options.max_diff_chars);
+        remaining -= 1;
+        if share == 0 {
+            changes.omitted.push(path.to_owned());
+            return;
+        }
+        let summary = generated_summary(path, patch);
+        let patch = summary.as_deref().unwrap_or(patch);
+        let context =
+            if options.include_context && modified && summary.is_none() && context_left > 0 {
+                context_file(root, path, staged_only, options.amend)
+            } else {
+                None
+            };
+        if privacy::looks_sensitive(patch)
+            || context.as_deref().is_some_and(privacy::looks_sensitive)
+        {
+            eprintln!("warning: omitted {path:?} from the prompt (possible secret)");
+            changes.omitted.push(path.to_owned());
+            return;
+        }
+        if let Some(content) = context {
+            context_left = context_left.saturating_sub(content.chars().count());
+            changes.context_files.push(ContextFile {
+                path: path.to_owned(),
+                content,
+            });
+        }
+        changes.paths.push(path.to_owned());
+        diff_left -= append_section(&mut changes.diff, patch, share);
     };
 
-    Ok(CollectedChanges {
-        diff,
-        context_files,
-        file_count,
-        staged_only,
-    })
+    // Limit the number of patches resident at once. Verify Git's actual paths
+    // so a concurrent rename or directory replacement cannot bypass filtering.
+    args.extend(["--patch-with-raw", "-z", "--"]);
+    for batch in tracked.chunks(24) {
+        let mut command = args.clone();
+        command.extend(batch.iter().map(|(_, path)| path.as_str()));
+        let output = run_git(root, &command)?;
+        let (raw, patches) = output
+            .split_once("\0\0")
+            .context("changes moved during collection. Rerun gcm")?;
+        let mut entries = raw.split('\0');
+        let mut sections = split_diff_sections(patches).into_iter();
+        for (status, path) in batch {
+            let header = entries.next().context("missing Git change status")?;
+            if entries.next() != Some(path.as_str()) || !header.ends_with(status.as_str()) {
+                bail!("files changed during collection. Review git status and rerun gcm");
+            }
+            let section = sections.next().context("missing Git patch")?;
+            if status.as_str() == "T" {
+                let new_file = sections.next().context("missing type change patch")?;
+                add(path, &format!("{section}{new_file}"), false);
+            } else {
+                add(path, section, status.as_str() == "M");
+            }
+        }
+        if entries.next().is_some() || sections.next().is_some() {
+            bail!("unexpected Git patch. Review git status and rerun gcm");
+        }
+    }
+    for path in untracked {
+        if let Some(patch) = untracked_patch(root, &path) {
+            add(&path, &patch, false);
+        }
+    }
+    Ok(changes)
+}
+
+fn generated_summary(path: &str, patch: &str) -> Option<String> {
+    let file = path.rsplit('/').next()?;
+    if patch.len() < 16_384
+        || !(matches!(file, "package-lock.json" | "pnpm-lock.yaml" | "go.sum")
+            || file.ends_with(".lock")
+            || file.contains(".generated.")
+            || file.contains(".min.")
+            || file.ends_with(".map")
+            || file.ends_with(".pb.go"))
+    {
+        return None;
+    }
+    let mut added = 0;
+    let mut removed = 0;
+    for line in patch.lines().skip_while(|line| !line.starts_with("@@")) {
+        added += usize::from(line.starts_with('+'));
+        removed += usize::from(line.starts_with('-'));
+    }
+    Some(format!(
+        "diff --git a/{path} b/{path}\n[large generated file: +{added} -{removed} lines]\n"
+    ))
+}
+
+fn context_file(root: &Path, path: &str, index: bool, amend: bool) -> Option<String> {
+    let content = if index || amend {
+        let revision = if amend { "HEAD" } else { "" };
+        let object = format!("{revision}:{path}");
+        let size = run_git(root, &["cat-file", "-s", &object])
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()?;
+        if size > MAX_CONTEXT_FILE_SIZE {
+            return None;
+        }
+        run_git(root, &["cat-file", "blob", &object]).ok()?
+    } else {
+        read_text_file(root, Path::new(path))?
+    };
+    (content.len() <= MAX_CONTEXT_FILE_SIZE as usize
+        && !content.contains('\0')
+        && !content.trim().is_empty())
+    .then_some(content)
 }
 
 pub fn user_name(root: &Path) -> Option<String> {
@@ -173,7 +335,7 @@ pub fn user_name(root: &Path) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-pub fn recent_commits(root: &Path, author: Option<&str>) -> Vec<String> {
+pub fn recent_commits(root: &Path, author: Option<&str>, amend: bool) -> Vec<String> {
     let mut args = vec![
         "log",
         "-n",
@@ -186,6 +348,9 @@ pub fn recent_commits(root: &Path, author: Option<&str>) -> Vec<String> {
         args.push(author);
     }
 
+    if amend {
+        args.extend(["HEAD^", "--"]);
+    }
     match run_git(root, &args) {
         Ok(output) => output
             .lines()
@@ -196,36 +361,6 @@ pub fn recent_commits(root: &Path, author: Option<&str>) -> Vec<String> {
             .collect(),
         Err(_) => Vec::new(),
     }
-}
-
-fn collect_context(root: &Path, base: &str, use_index: bool) -> Vec<ContextFile> {
-    let mut paths = list_paths(
-        root,
-        &["diff", "--name-only", "--diff-filter=M", "-z", base, "--"],
-    )
-    .unwrap_or_default();
-    paths.sort();
-    paths.dedup();
-
-    let mut files = Vec::new();
-    for path in paths {
-        let content = if use_index {
-            run_git(root, &["show", &format!(":{path}")]).ok()
-        } else {
-            read_text_file(root, Path::new(&path))
-        };
-
-        let Some(content) = content else {
-            continue;
-        };
-        if content.len() > MAX_CONTEXT_FILE_SIZE as usize || content.contains('\0') {
-            continue;
-        }
-        if !content.trim().is_empty() {
-            files.push(ContextFile { path, content });
-        }
-    }
-    files
 }
 
 fn read_text_file(root: &Path, path: &Path) -> Option<String> {
@@ -259,7 +394,7 @@ fn has_head(root: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn run_git(cwd: &Path, args: &[&str]) -> Result<String> {
+pub fn run_git(cwd: &Path, args: &[&str]) -> Result<String> {
     let output = Command::new("git")
         .arg("-c")
         .arg("core.quotepath=false")
@@ -274,27 +409,28 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<String> {
         bail!("git {} failed: {}", args.join(" "), stderr.trim());
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8(output.stdout)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned()))
 }
 
-fn split_diff_sections(diff: &str) -> Vec<String> {
+fn split_diff_sections(diff: &str) -> Vec<&str> {
     let mut sections = Vec::new();
-    let mut current = String::new();
-
-    for line in diff.split_inclusive('\n') {
-        if line.starts_with("diff --git ") && !current.is_empty() {
-            sections.push(std::mem::take(&mut current));
-        }
-        current.push_str(line);
+    let mut start = 0;
+    for (newline, _) in diff.match_indices("\ndiff --git ") {
+        sections.push(&diff[start..=newline]);
+        start = newline + 1;
     }
-    if !current.is_empty() {
-        sections.push(current);
+    if start < diff.len() {
+        sections.push(&diff[start..]);
     }
-
     sections
 }
 
-fn truncate_diff(sections: &[String], max_diff_chars: usize, max_total_chars: usize) -> String {
+fn truncate_diff(
+    sections: &[impl AsRef<str>],
+    max_diff_chars: usize,
+    max_total_chars: usize,
+) -> String {
     let mut output = String::new();
     let mut remaining_budget = max_total_chars;
 
@@ -307,92 +443,77 @@ fn truncate_diff(sections: &[String], max_diff_chars: usize, max_total_chars: us
         let remaining_sections = sections.len() - index;
         let fair_share = (remaining_budget / remaining_sections).max(1);
         let limit = max_diff_chars.min(fair_share);
-        if let Some((offset, _)) = section.char_indices().nth(limit) {
-            const MARKER: &str = "\n... [diff truncated]\n";
-            let prefix = &section[..offset];
-            if limit > MARKER.len() {
-                output.extend(prefix.chars().take(limit - MARKER.len()));
-                output.push_str(MARKER);
-            } else {
-                // Even the marker would crowd out the entire diff.
-                output.push_str(prefix);
-            }
-            remaining_budget -= limit;
-        } else {
-            output.push_str(section);
-            remaining_budget -= section.chars().count();
-        }
+        remaining_budget -= append_section(&mut output, section.as_ref(), limit);
     }
-
     output
 }
 
-fn untracked_patches(root: &Path) -> Result<String> {
-    let output = run_git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+fn append_section(output: &mut String, section: &str, limit: usize) -> usize {
+    if let Some((offset, _)) = section.char_indices().nth(limit) {
+        const MARKER: &str = "\n... [diff truncated]\n";
+        let prefix = &section[..offset];
+        if limit > MARKER.len() {
+            output.extend(prefix.chars().take(limit - MARKER.len()));
+            output.push_str(MARKER);
+        } else {
+            // Even the marker would crowd out the entire diff.
+            output.push_str(prefix);
+        }
+        limit
+    } else {
+        output.push_str(section);
+        section.chars().count()
+    }
+}
+
+fn untracked_patch(root: &Path, relative: &str) -> Option<String> {
+    let file = worktree::open_regular(root, Path::new(relative)).ok()??;
+    let metadata = file.metadata().ok()?;
     let mut patches = String::new();
-
-    for relative in output.split('\0').filter(|path| !path.is_empty()) {
-        let Ok(Some(file)) = worktree::open_regular(root, Path::new(relative)) else {
-            continue;
-        };
-        let metadata = match file.metadata() {
-            Ok(metadata) => metadata,
-            Err(_) => continue,
-        };
-
-        if metadata.len() > MAX_UNTRACKED_FILE_SIZE {
-            patches.push_str(&format!(
+    if metadata.len() > MAX_UNTRACKED_FILE_SIZE {
+        patches.push_str(&format!(
                 "diff --git a/{relative} b/{relative}\nnew file mode 100644\n--- /dev/null\n+++ b/{relative}\n\\ File too large to diff ({} KB)\n",
                 metadata.len() / 1024
             ));
-            continue;
-        }
-
-        let mut bytes = Vec::new();
-        if file
-            .take(MAX_UNTRACKED_FILE_SIZE + 1)
-            .read_to_end(&mut bytes)
-            .is_err()
-            || bytes.len() > MAX_UNTRACKED_FILE_SIZE as usize
-        {
-            continue;
-        }
-
-        if bytes.iter().take(8000).any(|byte| *byte == 0) {
-            patches.push_str(&format!(
-                "diff --git a/{relative} b/{relative}\nnew file mode 100644\nBinary files /dev/null and b/{relative} differ\n"
-            ));
-            continue;
-        }
-
-        let content = String::from_utf8_lossy(&bytes);
-        let ends_with_newline = content.ends_with('\n');
-        let lines: Vec<&str> = content.split('\n').collect();
-        let line_count = if content.is_empty() {
-            0
-        } else if ends_with_newline {
-            lines.len().saturating_sub(1)
-        } else {
-            lines.len()
-        };
-
-        patches.push_str(&format!(
-            "diff --git a/{relative} b/{relative}\nnew file mode 100644\n--- /dev/null\n+++ b/{relative}\n"
-        ));
-        if line_count > 0 {
-            patches.push_str(&format!("@@ -0,0 +1,{line_count} @@\n"));
-            for line in lines.iter().take(line_count) {
-                patches.push('+');
-                patches.push_str(line);
-                patches.push('\n');
-            }
-        }
-        if !ends_with_newline && !content.is_empty() {
-            patches.push_str("\\ No newline at end of file\n");
-        }
+        return Some(patches);
     }
 
-    Ok(patches)
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_UNTRACKED_FILE_SIZE + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() > MAX_UNTRACKED_FILE_SIZE as usize
+    {
+        return None;
+    }
+
+    if bytes.iter().take(8000).any(|byte| *byte == 0) {
+        patches.push_str(&format!(
+                "diff --git a/{relative} b/{relative}\nnew file mode 100644\nBinary files /dev/null and b/{relative} differ\n"
+            ));
+        return Some(patches);
+    }
+
+    let content = String::from_utf8_lossy(&bytes);
+    let ends_with_newline = content.ends_with('\n');
+    let line_count = content.split_terminator('\n').count();
+
+    patches.push_str(&format!(
+            "diff --git a/{relative} b/{relative}\nnew file mode 100644\n--- /dev/null\n+++ b/{relative}\n"
+        ));
+    if line_count > 0 {
+        patches.push_str(&format!("@@ -0,0 +1,{line_count} @@\n"));
+        for line in content.split_terminator('\n') {
+            patches.push('+');
+            patches.push_str(line);
+            patches.push('\n');
+        }
+    }
+    if !ends_with_newline && !content.is_empty() {
+        patches.push_str("\\ No newline at end of file\n");
+    }
+    Some(patches)
 }
 
 #[cfg(test)]
@@ -445,7 +566,8 @@ mod tests {
         let mut changes = CollectedChanges {
             diff: truncate_diff(&sections, 180, 300),
             context_files: vec![],
-            file_count: 2,
+            paths: vec![],
+            omitted: vec![],
             staged_only: true,
         };
         for (per_file, total) in [(130, 250), (100, 220), (80, 120)] {
@@ -466,7 +588,7 @@ mod tests {
         assert!(status.success());
         let path = dir.path().join("empty.txt");
         fs::write(&path, "").unwrap();
-        let patch = untracked_patches(dir.path()).unwrap();
+        let patch = untracked_patch(dir.path(), "empty.txt").unwrap();
         assert!(patch.contains("diff --git a/empty.txt b/empty.txt"));
         assert!(!patch.contains("@@"));
     }

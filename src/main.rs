@@ -1,13 +1,17 @@
+mod cache;
 mod cli;
+mod commands;
 mod config;
 mod copilot;
 mod git;
 mod install;
 mod message;
+mod privacy;
 mod prompt;
+mod terminal;
 mod worktree;
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 
 use anyhow::{Result, bail};
 use clap::Parser;
@@ -82,51 +86,106 @@ fn print_output(text: &str) -> Result<()> {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
-
-    if let Some(command) = cli.command {
-        return install::run(command);
+    if let Some(command) = &cli.command {
+        return commands::run(&cli, command);
     }
-
     if cli.list_models {
-        let (oauth, source) = copilot::find_oauth_token()?;
-        if cli.verbose {
-            eprintln!("Using Copilot credentials from {source}");
-        }
-        let client = copilot::CopilotClient::authenticate(&oauth, cli.verbose)?;
-        for model in client.list_models()? {
-            print_output(&model)?;
-        }
-        return Ok(());
+        return commands::models(cli.verbose, cli.json);
+    }
+    if cli.interactive && !io::stdin().is_terminal() {
+        bail!("--interactive requires a terminal");
     }
 
-    let message = run_in_repo(&cli, |repo, config, changes| {
-        generate(&cli, repo, config, changes)
+    let mut session = Session::default();
+    let output = run_in_repo(&cli, |repo, config, changes| {
+        session.generate(&cli, repo, config, changes)
     })?;
-    print_output(message.trim_end())
+    if !output.is_empty() {
+        print_output(output.trim_end())?;
+    }
+    Ok(())
 }
 
 fn run_in_repo(
     cli: &Cli,
-    generate: impl FnOnce(&Repo, &Config, CollectedChanges) -> Result<String>,
+    generate: impl FnMut(&Repo, &Config, &CollectedChanges) -> Result<String>,
+) -> Result<String> {
+    run_with_input(cli, generate, io::stdin().lock())
+}
+
+fn run_with_input(
+    cli: &Cli,
+    mut generate: impl FnMut(&Repo, &Config, &CollectedChanges) -> Result<String>,
+    mut input: impl io::BufRead,
 ) -> Result<String> {
     let repo = git::discover(&cli.repo)?;
-    let config = Config::load(&repo.root, cli)?;
-    let pending = cli
-        .autocommit
+    let mut config = Config::load(Some(&repo.root), cli)?;
+    let committing = cli.autocommit || cli.interactive;
+    let pending = committing
         .then(|| git::CommitState::capture(&repo.root))
         .transpose()?;
     let changes = git::collect_changes(
         &repo.root,
         ChangeOptions {
-            staged_only: cli.staged || cli.autocommit,
+            staged_only: cli.staged || committing,
             all: cli.all,
+            amend: cli.amend,
+            exclude: &cli.exclude,
             no_untracked: cli.no_untracked,
             include_context: config.include_context,
             max_diff_chars: config.max_diff_chars,
             max_total_chars: config.max_total_chars,
+            max_context_chars: config.max_context_chars,
         },
     )?;
+    let scope = if cli.amend {
+        "last commit"
+    } else if changes.staged_only {
+        "staged changes only"
+    } else if cli.no_untracked {
+        "working tree, tracked files only"
+    } else {
+        "working tree including untracked files"
+    };
+    if cli.verbose {
+        eprintln!(
+            "Repository: {} (branch {})\nInput: {scope}, {} file(s), {} diff chars, {} context file(s)",
+            repo.name,
+            repo.branch,
+            changes.paths.len(),
+            changes.diff.chars().count(),
+            changes.context_files.len()
+        );
+    }
+    if cli.preview {
+        if cli.json {
+            return Ok(serde_json::json!({"source":scope,"files":changes.paths, "omitted":changes.omitted}).to_string());
+        }
+        let mut output = format!("Input: {scope}\nIncluded files ({})", changes.paths.len());
+        for path in &changes.paths {
+            output.push_str(&format!("\n  {}", path.escape_debug()));
+        }
+        if !changes.omitted.is_empty() {
+            output.push_str("\nOmitted from prompt");
+            for path in &changes.omitted {
+                output.push_str(&format!("\n  {}", path.escape_debug()));
+            }
+        }
+        return Ok(output);
+    }
+    if !changes.omitted.is_empty() {
+        eprintln!(
+            "warning: {} file(s) excluded from the prompt. Use --preview to inspect omissions.",
+            changes.omitted.len()
+        );
+        if committing && !cli.amend {
+            eprintln!("Git will still commit ALL staged files.");
+        }
+    }
     if changes.diff.trim().is_empty() {
+        if !changes.omitted.is_empty() {
+            bail!("no changes left after filtering. Check --preview and .gcmignore");
+        }
         if cli.no_untracked {
             bail!(
                 "no changes to tracked files. Stage new files with `git add <path>` or omit --no-untracked"
@@ -135,140 +194,216 @@ fn run_in_repo(
         bail!("no changes to describe. Check `git status` for details");
     }
 
-    let message = generate(&repo, &config, changes)?;
-    if message.trim().is_empty() {
-        bail!("Copilot returned an empty commit message");
+    prompt::customize(cli, &repo, &changes, &mut config);
+    if cli.print_prompt {
+        let text = generate(&repo, &config, &changes)?;
+        return Ok(if cli.json {
+            serde_json::json!({"prompt":text}).to_string()
+        } else {
+            text
+        });
     }
-    if config.conventional && !cli.print_prompt && !message::is_conventional(message.trim()) {
-        bail!(
-            "Copilot returned an invalid Conventional Commit. Expected `type: description` or `type(scope): description` and a blank line before any body. Retry or use --no-conventional"
-        );
+
+    let mut messages = Vec::<String>::new();
+    let mut last = None;
+    while messages.len() < usize::from(cli.count.unwrap_or(1)) {
+        let mut message = suggestion(cli, &config, &messages, last.as_deref(), |request| {
+            generate(&repo, request, &changes)
+        })?;
+        last = message.lines().next().map(str::to_owned);
+        if cli.interactive {
+            match terminal::review(
+                cli,
+                &repo.root,
+                &mut message,
+                config.conventional,
+                &mut input,
+            )? {
+                terminal::Review::Cancel => return Ok(String::new()),
+                terminal::Review::Regenerate => {
+                    if let Some(state) = &pending {
+                        state.verify(&repo.root)?;
+                    }
+                    terminal::status("Reusing unchanged input");
+                    continue;
+                }
+                terminal::Review::Commit => {}
+            }
+        } else if cli.edit {
+            message = terminal::edit(&repo.root, &message)?;
+            message::validate(&message, cli, config.conventional)?;
+        }
+        if cli.copy {
+            terminal::copy(&message)?;
+        }
+        messages.push(message);
     }
     if let Some(state) = pending {
-        state.commit(&repo.root, message.trim())?;
+        state.commit(&repo.root, &messages[0], cli.amend)?;
     }
-    Ok(message)
+    if cli.json {
+        return Ok(serde_json::json!({"messages":messages,"committed":committing,"amended":committing && cli.amend}).to_string());
+    }
+    Ok(messages.join("\n\n---\n\n"))
 }
 
-fn generate(
+fn suggestion(
     cli: &Cli,
-    repo: &Repo,
     config: &Config,
-    mut changes: CollectedChanges,
+    messages: &[String],
+    last: Option<&str>,
+    mut generate: impl FnMut(&Config) -> Result<String>,
 ) -> Result<String> {
-    let mut budget = Budget::from_config(config);
-    let user_name = git::user_name(&repo.root);
-    let repo_commits = git::recent_commits(&repo.root, None);
-    let user_commits = user_name
-        .as_deref()
-        .map(|name| git::recent_commits(&repo.root, Some(name)))
-        .unwrap_or_default();
-
-    if cli.verbose {
-        let scope = if changes.staged_only {
-            "staged changes only"
-        } else if cli.no_untracked {
-            "working tree, tracked files only"
-        } else {
-            "working tree including untracked files"
-        };
-        eprintln!(
-            "Repository: {} (branch {})\nInput: {scope}, {} file(s), {} diff chars, {} context file(s)",
-            repo.name,
-            repo.branch,
-            changes.file_count,
-            changes.diff.chars().count(),
-            changes.context_files.len()
-        );
+    let mut request = config.clone();
+    if let Some(previous) = last {
+        request.instructions.push(format!(
+            "Use different wording from this previous subject: {previous}"
+        ));
     }
+    let mut retry = false;
+    loop {
+        let raw = generate(&request)?;
+        let text = raw.trim().to_owned();
+        let result = message::validate(&text, cli, config.conventional).and_then(|_| {
+            if messages.contains(&text) || last == text.lines().next() {
+                bail!("generate a distinct alternative");
+            }
+            Ok(())
+        });
+        match result {
+            Ok(()) => return Ok(text),
+            Err(err) if !retry => {
+                retry = true;
+                if cli.verbose {
+                    eprintln!("Retrying after invalid message: {err}");
+                }
+                request.instructions.push(format!(
+                    "Correction required: {err}. Return only the corrected message."
+                ));
+            }
+            Err(err) => {
+                bail!("Copilot returned an invalid message after retrying. {err}");
+            }
+        }
+    }
+}
 
-    if cli.print_prompt {
+#[derive(Default)]
+struct Session {
+    client: Option<copilot::CopilotClient>,
+    history: Option<(Vec<String>, Vec<String>)>,
+    budget: Option<Budget>,
+}
+
+impl Session {
+    fn generate(
+        &mut self,
+        cli: &Cli,
+        repo: &Repo,
+        config: &Config,
+        original: &CollectedChanges,
+    ) -> Result<String> {
+        let mut budget = self.budget.unwrap_or_else(|| Budget::from_config(config));
+        let mut changes = original.clone();
+        let (repo_commits, user_commits) = self.history.get_or_insert_with(|| {
+            std::thread::scope(|s| {
+                let recent = s.spawn(|| git::recent_commits(&repo.root, None, cli.amend));
+                let user = git::user_name(&repo.root)
+                    .map(|name| git::recent_commits(&repo.root, Some(&name), cli.amend))
+                    .unwrap_or_default();
+                (recent.join().expect("Git log worker"), user)
+            })
+        });
+        let mut prompt = build_prompt(repo, config, repo_commits, user_commits, &changes, budget);
+        privacy::check_prompt(&prompt.user)?;
+        if cli.print_prompt {
+            if cli.verbose {
+                report_settings(config, budget);
+            }
+            return Ok(prompt.debug());
+        }
+
+        terminal::status("Generating commit message…");
+        if self.client.as_ref().is_none_or(|client| client.expired()) {
+            let client = copilot::connect(cli.verbose)?;
+            if let Some(limit) = client.model_prompt_limit(&config.model) {
+                if cli.verbose {
+                    eprintln!("Model {} prompt token limit: {limit}", config.model);
+                }
+                budget = Budget::for_model(limit, config);
+            }
+            self.client = Some(client);
+        }
+        let client = self.client.as_ref().unwrap();
+        if budget != Budget::from_config(config) {
+            changes.shrink_diff(budget.max_diff_chars, budget.max_total_chars);
+            prompt = build_prompt(repo, config, repo_commits, user_commits, &changes, budget);
+        }
         if cli.verbose {
             report_settings(config, budget);
         }
-        let prompt = build_prompt(repo, config, &repo_commits, &user_commits, &changes, budget);
-        return Ok(prompt.debug());
-    }
 
-    let (oauth, source) = copilot::find_oauth_token()?;
-    if cli.verbose {
-        eprintln!("Using Copilot credentials from {source}");
-    }
-    let client = copilot::CopilotClient::authenticate(&oauth, cli.verbose)?;
-
-    if let Some(limit) = client.model_prompt_limit(&config.model) {
-        if cli.verbose {
-            eprintln!("Model {} prompt token limit: {limit}", config.model);
-        }
-        let tuned = Budget::for_model(limit, config);
-        if tuned != budget {
-            budget = tuned;
-            changes.shrink_diff(budget.max_diff_chars, budget.max_total_chars);
-        }
-    }
-
-    let mut prompt = build_prompt(repo, config, &repo_commits, &user_commits, &changes, budget);
-
-    if cli.verbose {
-        report_settings(config, budget);
-    }
-
-    let mut attempts = 0u32;
-    let response = loop {
-        match client.chat(
-            &config.model,
-            &prompt.system,
-            &prompt.user,
-            config.temperature,
-            config.max_tokens,
-        ) {
-            Ok(response) => break response,
-            Err(err) => {
-                if attempts < 2 {
-                    let text = format!("{err:#}");
-                    if let Some((actual, limit)) = copilot::parse_token_limit_error(&text) {
-                        let ratio = (limit as f64 / actual.max(1) as f64) * 0.85;
-                        let next = budget.scaled(ratio);
-                        if next != budget {
-                            if cli.verbose {
-                                eprintln!(
-                                    "Prompt exceeded the model limit ({actual} > {limit} tokens); retrying with {} diff chars and {} context chars",
-                                    next.max_total_chars, next.max_context_chars
+        let mut attempts = 0u32;
+        let response = loop {
+            if budget != Budget::from_config(config) {
+                privacy::check_prompt(&prompt.user)?;
+            }
+            match client.chat(
+                &config.model,
+                &prompt.system,
+                &prompt.user,
+                config.temperature,
+                config.max_tokens,
+            ) {
+                Ok(response) => break response,
+                Err(err) => {
+                    if attempts < 2 {
+                        let text = format!("{err:#}");
+                        if let Some((actual, limit)) = copilot::parse_token_limit_error(&text) {
+                            let ratio = (limit as f64 / actual.max(1) as f64) * 0.85;
+                            let next = budget.scaled(ratio);
+                            if next != budget {
+                                if cli.verbose {
+                                    eprintln!(
+                                        "Prompt exceeded the model limit ({actual} > {limit} tokens); retrying with {} diff chars and {} context chars",
+                                        next.max_total_chars, next.max_context_chars
+                                    );
+                                }
+                                budget = next;
+                                changes.shrink_diff(budget.max_diff_chars, budget.max_total_chars);
+                                prompt = build_prompt(
+                                    repo,
+                                    config,
+                                    repo_commits,
+                                    user_commits,
+                                    &changes,
+                                    budget,
                                 );
+                                attempts += 1;
+                                continue;
                             }
-                            budget = next;
-                            changes.shrink_diff(budget.max_diff_chars, budget.max_total_chars);
-                            prompt = build_prompt(
-                                repo,
-                                config,
-                                &repo_commits,
-                                &user_commits,
-                                &changes,
-                                budget,
-                            );
-                            attempts += 1;
-                            continue;
                         }
                     }
+                    return Err(err);
                 }
-                return Err(err);
+            }
+        };
+
+        if cli.verbose {
+            if let Some(usage) = &response.usage {
+                eprintln!(
+                    "Tokens: {} prompt, {} completion",
+                    usage.prompt_tokens, usage.completion_tokens
+                );
+            }
+            if let Some(model) = &response.model {
+                eprintln!("Response model: {model}");
             }
         }
-    };
 
-    if cli.verbose {
-        if let Some(usage) = &response.usage {
-            eprintln!(
-                "Tokens: {} prompt, {} completion",
-                usage.prompt_tokens, usage.completion_tokens
-            );
-        }
-        if let Some(model) = &response.model {
-            eprintln!("Response model: {model}");
-        }
+        self.budget = Some(budget);
+        Ok(message::extract(response.content()?))
     }
-
-    Ok(message::extract(response.content()?))
 }
 
 fn report_settings(config: &Config, budget: Budget) {
@@ -470,5 +605,145 @@ mod tests {
         let floor = budget.scaled(0.0001);
         assert_eq!(floor.max_total_chars, 2_000);
         assert_eq!(floor.max_context_chars, 600);
+    }
+    #[test]
+    fn amend_uses_head_only_and_preserves_pending_work() {
+        let (repo, mut cli) = staged_repo();
+        let root = repo.path();
+        git(root, &["commit", "-qm", "original"]);
+        let tree = git(root, &["rev-parse", "HEAD^{tree}"]);
+        fs::write(root.join("file"), "pending\n").unwrap();
+        git(root, &["add", "file"]);
+        fs::write(root.join("file"), "later\n").unwrap();
+        let status = git(root, &["status", "--porcelain"]);
+        cli.amend = true;
+        cli.autocommit = false;
+        run_in_repo(&cli, |_, _, changes| {
+            assert!(changes.diff.contains("+staged"));
+            assert!(!changes.diff.contains("pending") && !changes.diff.contains("later"));
+            Ok("feat: preview".into())
+        })
+        .unwrap();
+        assert_eq!(git(root, &["log", "-1", "--format=%s"]), "original\n");
+        cli.autocommit = true;
+        run_in_repo(&cli, |_, _, _| Ok("feat: amended".into())).unwrap();
+        assert_eq!(git(root, &["log", "-1", "--format=%s"]), "feat: amended\n");
+        assert_eq!(git(root, &["rev-parse", "HEAD^{tree}"]), tree);
+        assert_eq!(git(root, &["show", ":file"]), "pending\n");
+        assert_eq!(git(root, &["status", "--porcelain"]), status);
+    }
+
+    #[test]
+    fn interactive_cancel_eof_and_regenerate_are_safe() {
+        let (repo, mut cli) = staged_repo();
+        cli.autocommit = false;
+        cli.interactive = true;
+        for input in ["q\n", ""] {
+            let output =
+                run_with_input(&cli, |_, _, _| Ok("test: cancel".into()), input.as_bytes())
+                    .unwrap();
+            assert!(output.is_empty());
+            assert_eq!(git(repo.path(), &["status", "--porcelain"]), "A  file\n");
+        }
+        let mut attempts = 0;
+        let msg = run_with_input(
+            &cli,
+            |_, _, changes| {
+                attempts += 1;
+                assert!(changes.diff.contains("+staged"));
+                Ok(format!("feat: attempt {attempts}"))
+            },
+            "r\n\n".as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(msg, "feat: attempt 2");
+        assert_eq!(
+            git(repo.path(), &["log", "-1", "--format=%s"]),
+            "feat: attempt 2\n"
+        );
+    }
+
+    #[test]
+    fn retries_bad_format_and_reports_multiple_suggestions_as_json() {
+        let (repo, _) = staged_repo();
+        let mut cli = Cli::parse_from([
+            "gcm", "--count", "2", "--type", "fix", "--scope", "cli", "--short", "--json",
+        ]);
+        cli.repo = repo.path().to_owned();
+        let mut attempts = 0;
+        let out = run_in_repo(&cli, |_, config, _| {
+            attempts += 1;
+            match attempts {
+                1 => Ok("feat: wrong type".into()),
+                2 => {
+                    assert!(
+                        config
+                            .instructions
+                            .last()
+                            .unwrap()
+                            .contains("expected commit type fix")
+                    );
+                    Ok("fix(cli): first".into())
+                }
+                3 => Ok("fix(cli): first".into()),
+                4 => Ok("fix(cli): second".into()),
+                _ => panic!("unexpected retry"),
+            }
+        })
+        .unwrap();
+        let data: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            data["messages"],
+            serde_json::json!(["fix(cli): first", "fix(cli): second"])
+        );
+        assert_eq!(data["committed"], false);
+        assert_eq!(attempts, 4);
+    }
+
+    #[test]
+    fn retries_only_once_and_does_not_commit_invalid_output() {
+        let (repo, mut cli) = staged_repo();
+        cli.detailed = true;
+        let mut calls = 0;
+        let result = run_in_repo(&cli, |_, _, _| {
+            calls += 1;
+            Ok("feat: missing body".into())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 2);
+        assert_eq!(git(repo.path(), &["status", "--porcelain"]), "A  file\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_uses_the_git_setting_and_validates_edits() {
+        if std::env::var_os("GIT_EDITOR").is_some() {
+            return;
+        }
+        let (repo, mut cli) = staged_repo();
+        let root = repo.path();
+        cli.edit = true;
+        cli.conventional = true;
+        git(
+            root,
+            &[
+                "config",
+                "core.editor",
+                r#"sh -c 'echo invalid > "$1"' editor"#,
+            ],
+        );
+        let result = run_in_repo(&cli, |_, _, _| Ok("feat: initial".into()));
+        assert!(result.is_err());
+        assert_eq!(git(root, &["status", "--porcelain"]), "A  file\n");
+        git(
+            root,
+            &[
+                "config",
+                "core.editor",
+                r#"sh -c 'echo "feat: edited" > "$1"' editor"#,
+            ],
+        );
+        run_in_repo(&cli, |_, _, _| Ok("feat: initial".into())).unwrap();
+        assert_eq!(git(root, &["log", "-1", "--format=%s"]), "feat: edited\n");
     }
 }

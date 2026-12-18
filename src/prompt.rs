@@ -35,10 +35,115 @@ You excel in interpreting the purpose behind code changes to craft succinct, cle
 3. Identify the purpose of the changes to answer the *why* for the commit messages, also considering the optionally provided RECENT USER COMMITS.
 4. Review the provided RECENT REPOSITORY COMMITS to identify established commit message conventions. Focus on the format and style, ignoring commit-specific details like refs, tags, and authors.
 5. Generate a thoughtful and succinct commit message for the given CODE CHANGES. Follow the repository's writing conventions unless the requested message format overrides them.
-6. Remove any meta information like issue references, tags, or author names from the commit message. The developer will add them.
+6. Remove any meta information like issue references, tags, or author names from the commit message. Only include a reference when explicitly requested in custom instructions.
 7. Now only show your message, wrapped with a single markdown ```text codeblock! Do not provide any explanations or details"#;
 
 const CONVENTIONAL_INSTRUCTION: &str = "Follow Conventional Commits even if recent commits use a different style. Start with `type: description` or `type(scope): description`, for example `fix(cli): handle missing input`. For breaking changes, add ! before the colon. Keep the subject under 72 characters. Separate any body or footers from the subject with a blank line.";
+
+pub fn customize(
+    cli: &crate::Cli,
+    repo: &crate::Repo,
+    changes: &crate::CollectedChanges,
+    config: &mut crate::Config,
+) {
+    use std::collections::BTreeSet;
+    let instructions = &mut config.instructions;
+    if cli.short {
+        instructions.push("Return only a single subject line without a body or footers.".into());
+    }
+    if cli.detailed {
+        instructions
+            .push("Include a body explaining what changed and why after a blank line.".into());
+    }
+    if let Some(language) = &cli.language {
+        instructions.push(format!(
+            "Write the message in {language}. Keep Conventional Commit types in English."
+        ));
+    }
+    if let Some(kind) = &cli.kind {
+        instructions.push(format!("Use exactly the commit type `{kind}`."));
+    }
+    let areas: BTreeSet<_> = changes
+        .paths
+        .iter()
+        .filter_map(|p| {
+            let mut parts = p.split('/');
+            let first = parts.next()?;
+            let second = parts.next()?;
+            if matches!(
+                first,
+                "src" | "lib" | "apps" | "packages" | "services" | "crates"
+            ) {
+                Some(second.split('.').next()?)
+            } else {
+                Some(first)
+            }
+        })
+        .collect();
+    if areas.len() >= 3
+        && (cli.verbose || cli.interactive || std::io::IsTerminal::is_terminal(&std::io::stderr()))
+    {
+        eprintln!(
+            "Changes span {} areas. Consider splitting unrelated changes into separate commits.",
+            areas.len()
+        );
+    }
+    if let Some(scope) = &cli.scope {
+        instructions.push(format!("Use exactly the commit scope `{scope}`."));
+    } else if config.conventional
+        && areas.len() == 1
+        && let Some(area) = areas.first()
+        && !matches!(*area, "main" | "lib" | "index" | "mod")
+        && crate::message::valid_type(area)
+    {
+        instructions.push(format!(
+            "Use `{area}` as the scope if it describes the whole change."
+        ));
+    }
+    if config.conventional {
+        let removed_api = changes.diff.lines().any(|line| {
+            line.strip_prefix('-').is_some_and(|s| {
+                [
+                    "pub fn ",
+                    "pub struct ",
+                    "pub enum ",
+                    "export ",
+                    "public ",
+                    "pub trait ",
+                ]
+                .iter()
+                .any(|prefix| s.trim_start().starts_with(prefix))
+            })
+        });
+        if removed_api {
+            instructions.push("A public declaration was removed or changed. Check caller compatibility and use ! if this breaks the public API.".into());
+            if cli.verbose || cli.interactive {
+                eprintln!(
+                    "Public declaration changed. Check whether this needs a breaking change marker (!)."
+                );
+            }
+        } else {
+            instructions.push("Check for incompatible public API or behavior changes. Use ! only for a genuine breaking change.".into());
+        }
+    }
+    let issue = regex::Regex::new(r"(?:^|/)([A-Z][A-Z0-9]*-\d+|#?\d+)(?:[-_/]|$)").unwrap();
+    if let Some(capture) = issue.captures(&repo.branch) {
+        let id = &capture[1];
+        let issue = if id.bytes().all(|b| b.is_ascii_digit()) {
+            format!("#{id}")
+        } else {
+            id.to_owned()
+        };
+        if cli.verbose || cli.interactive {
+            eprintln!("Branch issue: {issue}");
+        }
+        if !cli.short {
+            instructions.push(format!(
+                "Add a `Refs: {issue}` footer for the branch issue after a blank line."
+            ));
+        }
+    }
+}
 
 pub fn build(options: &PromptOptions<'_>) -> Prompt {
     let mut user = String::new();
