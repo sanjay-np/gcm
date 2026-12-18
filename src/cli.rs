@@ -12,6 +12,20 @@ pub const VERSION: &str = match option_env!("GCM_RELEASE_VERSION") {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Sign in to GitHub Copilot for gcm.
+    Login {
+        /// Read a token from stdin or a hidden terminal prompt.
+        #[arg(long)]
+        with_token: bool,
+    },
+    /// Sign out of gcm locally and clear cached sessions.
+    Logout,
+    /// Check GitHub Copilot authentication.
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommand,
+    },
+
     /// Install the latest release or rebuild the original Cargo checkout.
     Update {
         /// Check for a newer GitHub release without installing it.
@@ -42,6 +56,12 @@ pub enum Command {
     },
     /// Print a shell completion script.
     Completions { shell: clap_complete::Shell },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuthCommand {
+    /// Check the active credential source and live Copilot access.
+    Status,
 }
 
 #[derive(Debug, Parser)]

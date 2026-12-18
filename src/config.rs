@@ -183,7 +183,7 @@ fn read_config(mut file: File, path: &Path) -> Result<FileConfig> {
         .with_context(|| format!("invalid config file: {}", path.display()))
 }
 
-fn global_config_dir() -> Option<PathBuf> {
+pub fn global_config_dir() -> Option<PathBuf> {
     env::var_os("XDG_CONFIG_HOME")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)

@@ -1,3 +1,4 @@
+mod auth;
 mod cache;
 mod cli;
 mod commands;
@@ -85,7 +86,17 @@ fn print_output(text: &str) -> Result<()> {
 }
 
 fn run() -> Result<()> {
-    let cli = Cli::parse();
+    let cli = Cli::try_parse().unwrap_or_else(|err| {
+        // Clap normally repeats unexpected arguments, which could be a token.
+        if err.use_stderr() && std::env::args_os().nth(1).as_deref() == Some("login".as_ref()) {
+            clap::Error::raw(
+                err.kind(),
+                "Use `gcm login` or `gcm login --with-token`. Supply tokens through stdin or the hidden prompt.\n",
+            )
+            .exit();
+        }
+        err.exit();
+    });
     if let Some(command) = &cli.command {
         return commands::run(&cli, command);
     }

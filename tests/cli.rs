@@ -672,3 +672,123 @@ fn invalid_workflows_are_rejected_before_authentication() {
         assert_eq!(out.status.code(), Some(2), "{args:?} {}", stderr(&out));
     }
 }
+
+#[cfg(unix)]
+fn isolated_auth(dir: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_gcm"));
+    cmd.current_dir(dir)
+        .env_clear()
+        .env("PATH", dir.join("bin"))
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join(".config"))
+        .env("XDG_CACHE_HOME", dir.join(".cache"))
+        .env("GCM_GITHUB_CLIENT_ID", "");
+    cmd
+}
+
+#[cfg(unix)]
+#[test]
+fn auth_commands_work_outside_repositories_and_preserve_other_logins() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    for args in [&["login"][..], &["logout"], &["auth", "status"]] {
+        let output = isolated_auth(dir)
+            .args(args)
+            .arg("--help")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", stderr(&output));
+    }
+    let missing = isolated_auth(dir)
+        .args(["auth", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(stderr(&missing).contains("gcm login"));
+    let no_input = isolated_auth(dir).arg("login").output().unwrap();
+    assert!(stderr(&no_input).contains("--with-token"));
+
+    let external = ".config/github-copilot/apps.json";
+    write(dir, external, "untouched");
+    write(dir, ".config/gcm/config.json", "{}");
+    let cache = if cfg!(target_os = "macos") {
+        "Library/Caches/gcm"
+    } else {
+        ".cache/gcm"
+    };
+    for name in ["session", "models", "unrelated"] {
+        write(dir, &format!("{cache}/{name}"), "placeholder");
+    }
+    for _ in 0..2 {
+        let out = isolated_auth(dir).arg("logout").output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+    }
+    assert!(!dir.join(cache).join("session").exists());
+    assert!(!dir.join(cache).join("models").exists());
+    assert!(dir.join(cache).join("unrelated").exists());
+    assert_eq!(fs::read_to_string(dir.join(external)).unwrap(), "untouched");
+    assert_eq!(
+        fs::read_to_string(dir.join(".config/gcm/config.json")).unwrap(),
+        "{}"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join(".config/gcm/auth-state")).unwrap(),
+        "signed-out\n"
+    );
+    let status = isolated_auth(dir)
+        .args(["auth", "status"])
+        .output()
+        .unwrap();
+    assert!(stderr(&status).contains("Not signed in"));
+}
+
+#[cfg(unix)]
+#[test]
+fn auth_input_errors_and_environment_overrides_never_print_secrets() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    for args in [
+        &["login", "--with-token", "private-marker"][..],
+        &["login", "--with-token=private-marker"],
+    ] {
+        let out = isolated_auth(dir).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(stderr(&out).contains("stdin"));
+        assert!(!stderr(&out).contains("private-marker"));
+        assert!(out.stdout.is_empty());
+    }
+    let mut child = isolated_auth(dir)
+        .args(["login", "--with-token"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"private-marker\nsecond-line\n")
+        .unwrap();
+    let bad = child.wait_with_output().unwrap();
+    assert!(!bad.status.success());
+    assert!(stderr(&bad).contains("one non-empty"));
+    assert!(bad.stdout.is_empty());
+    assert!(!stderr(&bad).contains("private-marker"));
+    assert!(!dir.join(".config/gcm/auth-state").exists());
+
+    // A newline makes header construction fail locally, before network I/O.
+    for args in [&["auth", "status"][..], &["logout"]] {
+        let out = isolated_auth(dir)
+            .args(args)
+            .env("COPILOT_GITHUB_TOKEN", "private-marker\ninvalid")
+            .env("GH_TOKEN", "unused\ninvalid")
+            .output()
+            .unwrap();
+        assert!(stderr(&out).contains("$COPILOT_GITHUB_TOKEN"));
+        assert!(!stderr(&out).contains("private-marker"));
+        assert!(!stdout(&out).contains("private-marker"));
+    }
+}

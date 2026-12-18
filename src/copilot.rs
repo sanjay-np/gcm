@@ -35,6 +35,17 @@ struct TokenResponse {
     endpoints: Option<Endpoints>,
 }
 
+impl TokenResponse {
+    fn direct(token: &str) -> Self {
+        Self {
+            token: token.to_owned(),
+            // Only short-lived, exchanged tokens may go in the session cache.
+            expires_at: None,
+            endpoints: None,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Endpoints {
     #[serde(default)]
@@ -140,7 +151,7 @@ pub fn connect(verbose: bool) -> Result<CopilotClient> {
 }
 
 pub fn connection(verbose: bool, cached: bool) -> Result<CopilotClient> {
-    let (oauth, source) = find_oauth_token()?;
+    let (oauth, source) = crate::auth::credentials()?;
     if verbose {
         eprintln!("Using Copilot credentials from {source}");
     }
@@ -154,24 +165,26 @@ impl CopilotClient {
     }
     fn authenticate(oauth_token: &str, verbose: bool, cached: bool) -> Result<Self> {
         let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(120))
             .build()
             .context("failed to build HTTP client")?;
 
         let cache = cached.then(|| Cache::new(oauth_token)).flatten();
-        let token: TokenResponse =
-            if let Some(hit) = cache.as_ref().and_then(|c| c.read("session", now() + 30)) {
-                if verbose {
-                    eprintln!("Reusing cached Copilot session");
-                }
-                hit
-            } else {
-                let token = Self::exchange(&http, oauth_token)?;
-                if let (Some(cache), Some(expiry)) = (&cache, token.expires_at) {
-                    cache.write("session", expiry, &token);
-                }
-                token
-            };
+        let token: TokenResponse = if oauth_token.starts_with("github_pat_") {
+            TokenResponse::direct(oauth_token)
+        } else if let Some(hit) = cache.as_ref().and_then(|c| c.read("session", now() + 30)) {
+            if verbose {
+                eprintln!("Reusing cached Copilot session");
+            }
+            hit
+        } else {
+            let token = Self::exchange(&http, oauth_token)?;
+            if let (Some(cache), Some(expiry)) = (&cache, token.expires_at) {
+                cache.write("session", expiry, &token);
+            }
+            token
+        };
         let api_base = token
             .endpoints
             .and_then(|endpoints| endpoints.api)
@@ -199,17 +212,26 @@ impl CopilotClient {
             .context("failed to contact the GitHub Copilot token service")?;
 
         let status = response.status();
-        let body = response.text().unwrap_or_default();
+        // The editor token exchange may be unavailable to a GitHub OAuth app.
+        // Copilot still checks the user token on the actual API request.
+        if status == reqwest::StatusCode::NOT_FOUND
+            && (oauth_token.starts_with("gho_") || oauth_token.starts_with("ghu_"))
+        {
+            return Ok(TokenResponse::direct(oauth_token));
+        }
         if !status.is_success() {
             if status == reqwest::StatusCode::UNAUTHORIZED {
                 bail!(
-                    "GitHub rejected the Copilot credentials (HTTP 401). Sign in again with the Copilot CLI or set a valid GITHUB_TOKEN."
+                    "GitHub rejected the credentials (HTTP 401). Check token environment variables or run `gcm login`."
                 );
             }
-            bail!("failed to obtain a Copilot token (HTTP {status}).");
+            bail!(
+                "failed to obtain a Copilot token (HTTP {status}). Check Copilot access or run `gcm login --with-token`."
+            );
         }
 
-        serde_json::from_str(&body)
+        response
+            .json()
             .context("the Copilot token service returned an unexpected response")
     }
 
@@ -218,9 +240,32 @@ impl CopilotClient {
             if let Some(cache) = &self.cache {
                 cache.invalidate();
             }
-            bail!("Copilot rejected the session. Retry to refresh credentials or run `gcm doctor`");
+            bail!(
+                "Copilot rejected the session (HTTP 401). Check the active token or run `gcm login --with-token` to replace a saved login"
+            );
         }
         Ok(())
+    }
+
+    // Verify access without using the session cache or sending repository data.
+    pub fn verify(oauth: &str) -> Result<Option<String>> {
+        let client = Self::authenticate(oauth, false, false)?;
+        if client.fetch_models()?.data.is_empty() {
+            bail!("Copilot returned no available models for this account");
+        }
+
+        // Some tokens grant Copilot access without profile access.
+        let account = client
+            .http
+            .get("https://api.github.com/user")
+            .headers(token_headers(oauth)?)
+            .timeout(Duration::from_secs(10))
+            .send()
+            .ok()
+            .and_then(|response| response.error_for_status().ok())
+            .and_then(|response| response.json::<Value>().ok())
+            .and_then(|value| value["login"].as_str().map(str::to_owned));
+        Ok(account)
     }
 
     pub fn list_models(&self) -> Result<Vec<String>> {
@@ -256,15 +301,14 @@ impl CopilotClient {
 
         let status = response.status();
         self.check_auth(status)?;
-        let body = response.text().unwrap_or_default();
         if !status.is_success() {
             bail!(
-                "failed to list Copilot models (HTTP {status}).{}",
-                body_preview(&body)
+                "failed to list Copilot models (HTTP {status}). Check the account's plan and Copilot permissions"
             );
         }
 
-        let models: ModelsResponse = serde_json::from_str(&body)
+        let models: ModelsResponse = response
+            .json()
             .context("the Copilot models endpoint returned an unexpected response")?;
         if let Some(cache) = &self.cache {
             cache.write("models", now() + 600, &models);
@@ -344,35 +388,25 @@ impl CopilotClient {
     }
 }
 
-pub fn find_oauth_token() -> Result<(String, String)> {
-    for name in ["COPILOT_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"] {
-        if let Ok(value) = env::var(name) {
-            let value = value.trim();
-            if !value.is_empty() {
-                return Ok((value.to_string(), format!("${name}")));
-            }
-        }
-    }
-
+pub fn external_credentials() -> Result<Option<(String, String)>> {
     if let Some(token) = gh_auth_token() {
-        return Ok((token, "gh auth token".to_string()));
+        return Ok(Some((token, "GitHub CLI (gh)".to_string())));
     }
 
     for path in copilot_config_paths() {
         if let Some(token) = read_oauth_from_file(&path)? {
-            return Ok((token, path.display().to_string()));
+            return Ok(Some((token, path.display().to_string())));
         }
     }
 
-    bail!(
-        "no GitHub Copilot credentials found.\n\
-         Sign in with the GitHub Copilot CLI or the Copilot Neovim plugin, or set \
-         COPILOT_GITHUB_TOKEN / GITHUB_TOKEN / GH_TOKEN."
-    );
+    Ok(None)
 }
 
 fn gh_auth_token() -> Option<String> {
-    let output = Command::new("gh").args(["auth", "token"]).output().ok()?;
+    let output = Command::new("gh")
+        .args(["auth", "token", "--hostname", "github.com"])
+        .output()
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -515,6 +549,17 @@ fn temperature_unsupported(body: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fine_grained_tokens_are_used_directly_without_an_editor_session() {
+        let client = CopilotClient::authenticate("github_pat_test", false, false).unwrap();
+        assert_eq!(client.api_base, DEFAULT_API_BASE);
+        assert_eq!(
+            client.auth_headers().unwrap()[AUTHORIZATION],
+            "Bearer github_pat_test"
+        );
+        assert!(client.expires_at.is_none());
+    }
 
     #[test]
     fn rejects_incomplete_messages_before_they_can_be_committed() {

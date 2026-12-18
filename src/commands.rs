@@ -2,10 +2,19 @@ use anyhow::{Context, Result, bail};
 use clap::CommandFactory;
 use std::io::Write;
 
-use crate::{Cli, Config, cli::Command, copilot, git, install, print_output};
+use crate::{
+    Cli, Config, auth,
+    cli::{AuthCommand, Command},
+    copilot, git, install, print_output,
+};
 
 pub fn run(cli: &Cli, command: &Command) -> Result<()> {
     match command {
+        Command::Login { with_token } => auth::login(*with_token),
+        Command::Logout => auth::logout(),
+        Command::Auth {
+            command: AuthCommand::Status,
+        } => auth::status(),
         Command::Update { check: true, .. } => install::check(),
         Command::Update { local, .. } => install::run(Some(*local)),
         Command::Uninstall => install::run(None),

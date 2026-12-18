@@ -65,6 +65,7 @@ jobs:
         env:
           ASSET: ${{ matrix.asset }}
           TAG: ${{ needs.check.outputs.tag }}
+          GCM_GITHUB_CLIENT_ID: ${{ vars.GCM_GITHUB_CLIENT_ID }}
         run: |
           rustup update stable --no-self-update
           rustup default stable

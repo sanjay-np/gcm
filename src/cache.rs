@@ -55,6 +55,19 @@ impl Cache {
         Some(())
     }
 
+    pub fn clear() -> std::io::Result<()> {
+        if let Some(dir) = dirs::cache_dir() {
+            for name in ["session", "models"] {
+                match std::fs::remove_file(dir.join("gcm").join(name)) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn invalidate(&self) {
         let _ = std::fs::remove_file(self.root.join("session"));
     }
