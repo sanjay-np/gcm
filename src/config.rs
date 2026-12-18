@@ -1,0 +1,224 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+use crate::cli::Cli;
+
+const DEFAULT_MODEL: &str = "gpt-4o-mini";
+const DEFAULT_TEMPERATURE: f64 = 0.1;
+const DEFAULT_MAX_TOKENS: u32 = 400;
+const DEFAULT_MAX_DIFF_CHARS: usize = 100_000;
+const DEFAULT_MAX_TOTAL_CHARS: usize = 200_000;
+const DEFAULT_MAX_CONTEXT_CHARS: usize = 100_000;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub model: String,
+    pub temperature: f64,
+    pub max_tokens: u32,
+    pub max_diff_chars: usize,
+    pub max_total_chars: usize,
+    pub max_context_chars: usize,
+    pub include_context: bool,
+    pub conventional: bool,
+    pub instructions: Vec<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            model: DEFAULT_MODEL.to_string(),
+            temperature: DEFAULT_TEMPERATURE,
+            max_tokens: DEFAULT_MAX_TOKENS,
+            max_diff_chars: DEFAULT_MAX_DIFF_CHARS,
+            max_total_chars: DEFAULT_MAX_TOTAL_CHARS,
+            max_context_chars: DEFAULT_MAX_CONTEXT_CHARS,
+            include_context: true,
+            conventional: false,
+            instructions: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct FileConfig {
+    model: Option<String>,
+    temperature: Option<f64>,
+    max_tokens: Option<u32>,
+    max_diff_chars: Option<usize>,
+    max_total_chars: Option<usize>,
+    max_context_chars: Option<usize>,
+    include_context: Option<bool>,
+    conventional: Option<bool>,
+    instructions: Option<Vec<String>>,
+}
+
+impl Config {
+    pub fn load(repo_root: &Path, cli: &Cli) -> Result<Self> {
+        let mut config = Config::default();
+
+        for path in global_config_paths() {
+            if let Some(file) = read_config(&path)? {
+                config.apply_file(file);
+            }
+        }
+
+        if let Some(file) = read_config(&repo_root.join(".commit-message.json"))? {
+            config.apply_file(file);
+        }
+
+        config.apply_cli(cli);
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn apply_file(&mut self, file: FileConfig) {
+        if let Some(value) = file.model {
+            self.model = value;
+        }
+        if let Some(value) = file.temperature {
+            self.temperature = value;
+        }
+        if let Some(value) = file.max_tokens {
+            self.max_tokens = value;
+        }
+        if let Some(value) = file.max_diff_chars {
+            self.max_diff_chars = value;
+        }
+        if let Some(value) = file.max_total_chars {
+            self.max_total_chars = value;
+        }
+        if let Some(value) = file.max_context_chars {
+            self.max_context_chars = value;
+        }
+        if let Some(value) = file.include_context {
+            self.include_context = value;
+        }
+        if let Some(value) = file.conventional {
+            self.conventional = value;
+        }
+        if let Some(value) = file.instructions {
+            self.instructions.extend(value);
+        }
+    }
+
+    fn apply_cli(&mut self, cli: &Cli) {
+        if let Some(value) = &cli.model {
+            self.model = value.clone();
+        }
+        if let Some(value) = cli.temperature {
+            self.temperature = value;
+        }
+        if let Some(value) = cli.max_tokens {
+            self.max_tokens = value;
+        }
+        if cli.conventional {
+            self.conventional = true;
+        }
+        if cli.no_context {
+            self.include_context = false;
+        }
+        self.instructions.extend(cli.instructions.iter().cloned());
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.model.trim().is_empty() {
+            bail!("model must not be empty");
+        }
+        if !self.temperature.is_finite() || !(0.0..=2.0).contains(&self.temperature) {
+            bail!("temperature must be between 0.0 and 2.0");
+        }
+        if self.max_tokens == 0 {
+            bail!("maxTokens must be greater than 0");
+        }
+        if self.max_diff_chars == 0 {
+            bail!("maxDiffChars must be greater than 0");
+        }
+        if self.max_total_chars == 0 {
+            bail!("maxTotalChars must be greater than 0");
+        }
+        if self.max_context_chars == 0 {
+            bail!("maxContextChars must be greater than 0");
+        }
+        Ok(())
+    }
+}
+
+fn read_config(path: &Path) -> Result<Option<FileConfig>> {
+    let contents = match fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
+    };
+    let config = serde_json::from_str(&contents)
+        .with_context(|| format!("invalid config file: {}", path.display()))?;
+    Ok(Some(config))
+}
+
+fn global_config_paths() -> Vec<PathBuf> {
+    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
+        return vec![
+            PathBuf::from(xdg)
+                .join("commit-message")
+                .join("config.json"),
+        ];
+    }
+    match dirs::home_dir() {
+        Some(home) => vec![
+            home.join(".config")
+                .join("commit-message")
+                .join("config.json"),
+        ],
+        None => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_camel_case_fields() {
+        let file: FileConfig = serde_json::from_str(
+            r#"{"maxTokens":123,"includeContext":false,"instructions":["use imperative mood"]}"#,
+        )
+        .unwrap();
+        assert_eq!(file.max_tokens, Some(123));
+        assert_eq!(file.include_context, Some(false));
+        assert_eq!(
+            file.instructions,
+            Some(vec!["use imperative mood".to_string()])
+        );
+    }
+
+    #[test]
+    fn later_files_override_scalars_and_append_instructions() {
+        let mut config = Config::default();
+        config.apply_file(FileConfig {
+            model: Some("first-model".to_string()),
+            instructions: Some(vec!["one".to_string()]),
+            ..Default::default()
+        });
+        config.apply_file(FileConfig {
+            model: Some("second-model".to_string()),
+            instructions: Some(vec!["two".to_string()]),
+            ..Default::default()
+        });
+
+        assert_eq!(config.model, "second-model");
+        assert_eq!(config.instructions, vec!["one", "two"]);
+    }
+
+    #[test]
+    fn rejects_invalid_temperature() {
+        let config = Config {
+            temperature: 3.0,
+            ..Config::default()
+        };
+        assert!(config.validate().is_err());
+    }
+}

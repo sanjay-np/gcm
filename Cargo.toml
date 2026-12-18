@@ -1,0 +1,21 @@
+[package]
+name = "commit-message"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Generate git commit messages with GitHub Copilot"
+license = "MIT"
+readme = "README.md"
+keywords = ["git", "commit", "copilot", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+dirs = "7.0.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "rustls"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+[dev-dependencies]
+tempfile = "3.27.0"
