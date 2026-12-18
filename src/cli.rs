@@ -2,6 +2,12 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
+// Release builds get their version from the workflow without a bot commit.
+const VERSION: &str = match option_env!("GCM_RELEASE_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Install the latest release or rebuild the original Cargo checkout.
@@ -18,7 +24,7 @@ pub enum Command {
 #[derive(Debug, Parser)]
 #[command(
     name = "gcm",
-    version,
+    version = VERSION,
     args_conflicts_with_subcommands = true,
     about = "Generate a git commit message with GitHub Copilot"
 )]

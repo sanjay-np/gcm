@@ -2,6 +2,7 @@ name: Release
 
 on:
   push:
+    branches: [master]
     tags: ['v*']
   workflow_dispatch:
 
@@ -10,7 +11,8 @@ permissions:
 
 concurrency:
   group: gcm-release
-  cancel-in-progress: false
+  # Serialize version selection and publication, retaining queued pushes.
+  queue: max
 
 jobs:
   check:
@@ -22,20 +24,13 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Check release version
+      - name: Select release version
         id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "gcm") | .version')
-          tag="v$version"
-          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$tag" ]]; then
-            echo "::error::Expected tag $tag to match Cargo.toml"
-            exit 1
-          fi
-          if git show-ref --verify --quiet "refs/tags/$tag" && [[ "$(git rev-list -1 "$tag")" != "$GITHUB_SHA" ]]; then
-            echo "::error::$tag already points to another commit"
-            exit 1
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          python3 -B -m unittest discover -s .github/scripts
+          python3 -B .github/scripts/release_version.py
       - name: Check formatting and lint
         run: |
           rustup update stable --no-self-update
@@ -48,6 +43,7 @@ jobs:
 
   build:
     needs: check
+    if: needs.check.outputs.tag != ''
     strategy:
       fail-fast: false
       matrix:
@@ -68,11 +64,14 @@ jobs:
       - name: Test and package native binary
         env:
           ASSET: ${{ matrix.asset }}
+          TAG: ${{ needs.check.outputs.tag }}
         run: |
           rustup update stable --no-self-update
           rustup default stable
+          export GCM_RELEASE_VERSION="${TAG#v}"
           cargo test --locked
           cargo build --release --locked
+          test "$(target/release/gcm --version)" = "gcm $GCM_RELEASE_VERSION"
           sh tests/installer.sh "$ASSET"
           cp target/release/gcm "$ASSET"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

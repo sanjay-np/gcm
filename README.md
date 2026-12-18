@@ -225,18 +225,15 @@ cargo run -- --print-prompt
 cargo run -- --verbose
 ```
 
-## Publish a release
+## Automatic releases
 
-Set the package version in `Cargo.toml`, refresh `Cargo.lock` with `cargo check`, and commit both files. Push the commit to GitHub. In **Actions → Release → Run workflow**, select that branch and run the workflow. It creates the release and its version tag from the selected commit.
+Each push to `master` starts the [release workflow](.github/workflows/release.yml). GitHub Actions queues pushes and publishes a release after the checks, native builds, and installer tests succeed. Each release includes four binaries for macOS and Linux, `SHA256SUMS`, and `install.sh`.
 
-You can also trigger the [release workflow](.github/workflows/release.yml) by pushing a matching version tag. For version 0.1.0, use the following commands.
+The first release uses the package version in `Cargo.toml`. Subsequent pushes increment the highest stable version tag by one patch, so `v0.1.0` becomes `v0.1.1`. To start a new minor or major version, raise the package version above the latest tag and refresh `Cargo.lock` with `cargo check` before pushing.
 
-```sh
-git tag v0.1.0
-git push origin v0.1.0
-```
+Released binaries report the selected version with `gcm --version`. Local Cargo builds use the package version. The workflow leaves the source branch unchanged.
 
-Choose one trigger per version. The workflow checks the tag against the package version, runs formatting and lint checks, and tests the binaries and installer on all four platforms. It publishes the four binaries, `SHA256SUMS`, and `install.sh` together. The curl URL becomes available after the first successful public release.
+You can retry a failed run from **Actions → Release**. Manual runs and explicit `vMAJOR.MINOR.PATCH` tags are also supported. The workflow reuses an existing tag for the same commit and skips publication if that tag already has a release.
 
 ## License
 
