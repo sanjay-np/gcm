@@ -2,7 +2,7 @@
 
 A terminal CLI that generates a git commit message from your changes with GitHub Copilot — the same way VS Code's **Generate Commit Message** sparkle button works.
 
-By default, `gcm` sends staged changes and recent commit subjects to Copilot and prints a suggested message. If nothing is staged, it uses working-tree changes and untracked files. Use `gcm --autocommit` to commit staged changes immediately.
+By default, `gcm` sends staged changes and recent commit subjects to Copilot and prints a suggested message in Conventional Commits format. If nothing is staged, it uses working-tree changes and untracked files. Pass `--no-untracked` to exclude untracked files from the diff or `--autocommit` to commit staged changes immediately.
 
 ```sh
 $ git add -p
@@ -18,7 +18,7 @@ feat: validate name input in greet function
 | Falls back to working tree + untracked files | Same |
 | Sends repo name, branch, last 5 repo commit subjects, last 5 commit subjects by your git user | Same |
 | Sends per-file diffs, truncated at 100k chars | Same (`maxDiffChars` in config) |
-| Skips binary files and untracked files over 1 MB | Same |
+| Skips binary files and untracked files over 1 MB | Includes a summary for these files |
 | Uses `copilot-fast` (`gpt-4o-mini`) with low temperature | Same default (`--model`, `--temperature`) |
 | Asks for a single ```` ```text ```` block and extracts it | Same |
 | Places the result in the message box for you to edit | Prints it to stdout for you to review |
@@ -66,8 +66,6 @@ Both commands work outside a Git repository. They manage the installation you in
 
 ## Authentication
 
-## Authentication
-
 The CLI looks for GitHub credentials in this order:
 
 1. `COPILOT_GITHUB_TOKEN`
@@ -103,11 +101,17 @@ gcm --autocommit
 # Everything: staged + unstaged + untracked
 gcm --all
 
+# Include all tracked edits and leave untracked files out of the diff
+gcm -a --no-untracked
+
+# Inspect staged input and settings in another repository, offline
+gcm -C ../project -spv
+
 # Add your own instruction
 gcm --instructions "Use imperative mood and mention the user impact"
 
-# Enforce Conventional Commits
-gcm --conventional
+# Allow the repository's own style for one run
+gcm --no-conventional
 
 # Preview the prompt before model-specific limits, without calling Copilot
 gcm --print-prompt
@@ -122,36 +126,44 @@ gcm --list-models
 gcm --verbose
 ```
 
+### Conventional Commits
+
+By default, `gcm` asks Copilot for a Conventional Commit and checks the result before printing or committing it. The subject must use `type: description` or `type(scope): description`. A breaking change can include `!` before the colon, as in `feat(api)!: remove the legacy endpoint`. Separate any body or footers from the subject with a blank line.
+
+If the format check fails, `gcm` exits with an error and leaves the staged changes in place. Use `--no-conventional` for one run or set `"conventional": false` in your configuration to disable the requirement. Use `--conventional` to override that setting.
+
 ### Autocommit
 
 Stage the changes you want to commit, then run `gcm -c`.
 
 ```sh
 git add -p
-gcm -c --conventional
+gcm -c
 ```
 
 `-c`, `--autocommit`, and `--auto-commit` all generate a message and run `git commit` without a review prompt. Git hooks and signing settings still apply. The generated message prints after a successful commit. The command never stages or pushes files.
 
-With nothing staged, autocommit exits before contacting Copilot. It also stops if generation fails, the message is empty, or the branch, HEAD, or staged tree has changed when checked before committing. Autocommit cannot be combined with `--all`, `--print-prompt`, or `--list-models`. Use `gcm --staged --print-prompt` to inspect the staged input offline.
+With nothing staged, autocommit exits before contacting Copilot. It also stops if generation fails, the message is empty, Copilot reports a truncated or filtered response, or the branch, HEAD, or staged tree has changed when checked before committing. If the response hits the token limit, increase `--max-tokens` and try again. Autocommit cannot be combined with `--all`, `--print-prompt`, or `--list-models`. Use `gcm --staged --print-prompt` to inspect the staged input offline.
 
 ### Options
 
 | Option | Description |
 | --- | --- |
 | `-s, --staged` | Only use staged changes |
-| `-a, --all` | Use staged, unstaged, and untracked changes |
+| `-a, --all` | Use the final working tree, including staged, unstaged, and untracked changes |
+| `--no-untracked` | Exclude untracked files from the diff while keeping the usual staged-first selection. Combine with `--all` for all tracked edits |
 | `-c, --autocommit` | Generate a message and immediately commit staged changes |
-| `--repo <PATH>` | Run against a repository at `PATH` |
+| `-C, --repo <PATH>` | Use the repository containing the specified directory or file |
 | `-m, --model <MODEL>` | Copilot model (default `gpt-4o-mini`) |
 | `-t, --temperature <FLOAT>` | Sampling temperature, 0.0–2.0 (default `0.1`) |
-| `--max-tokens <N>` | Maximum completion tokens (default `400`) |
+| `--max-tokens <N>` | Maximum completion tokens (minimum `1`, default `400`) |
 | `-i, --instructions <TEXT>` | Extra instruction; repeatable |
-| `--conventional` | Force Conventional Commits style |
+| `--conventional` | Enforce Conventional Commits (default) |
+| `--no-conventional` | Allow other commit message formats |
 | `--no-context` | Omit current-file context from the prompt |
-| `--print-prompt` | Print the system and user prompt, then exit |
-| `--list-models` | Print available Copilot model IDs, then exit |
-| `-v, --verbose` | Print diagnostics to stderr |
+| `-p, --print-prompt` | Print the system and user prompts offline, before model-specific limits |
+| `-l, --list-models` | Print Copilot model IDs. Accepts `--verbose` and rejects generation options |
+| `-v, --verbose` | Print diagnostics to stderr. Use `-pv` to inspect the selected changes, model settings and prompt limits offline |
 | `-h, --help` | Show help |
 | `-V, --version` | Show version |
 
@@ -176,19 +188,19 @@ Existing `commit-message/config.json` and `.commit-message.json` files still wor
   "maxTotalChars": 200000,
   "maxContextChars": 100000,
   "includeContext": true,
-  "conventional": false,
-  "instructions": ["Use Conventional Commits", "Mention user-facing changes"]
+  "conventional": true,
+  "instructions": ["Mention user-facing changes"]
 }
 ```
 
 CLI flags take precedence over project settings, global settings, and defaults, in that order. Instructions accumulate in global, project, then CLI order.
 
-The diff and context limits are also reduced automatically when the selected model reports a smaller prompt-token limit (the CLI reads `max_prompt_tokens` from Copilot's `/models` endpoint and retries with a smaller budget if a request still exceeds it). If a model rejects `temperature` (some newer reasoning models do), the CLI retries without it.
+The diff and context limits are also reduced automatically when the selected model reports a smaller prompt-token limit (the CLI reads `max_prompt_tokens` from Copilot's `/models` endpoint and retries with a smaller budget if a request still exceeds it). Retries reuse the original selection of changes. If a model rejects `temperature` (some newer reasoning models do), the CLI retries without it.
 
 ## How it works
 
 1. Finds the repository root and branch with `git`.
-2. Chooses changes: staged-only if anything is staged, otherwise working-tree changes (`git diff HEAD`) plus untracked files. With no commits yet, it uses `git diff --cached` and `git diff`.
+2. Uses staged changes when available. Otherwise, or with `--all`, it compares the working tree to `HEAD` and adds untracked files unless you pass `--no-untracked`. Before the first commit, the comparison uses Git’s empty tree so each file appears once.
 3. Builds the diff:
    - each file section is capped at `maxDiffChars` (default 100k characters)
    - total output is capped at `maxTotalChars` (default 200k characters)
@@ -198,7 +210,7 @@ The diff and context limits are also reduced automatically when the selected mod
 5. Adds current-file context (numbered lines) for modified files: index content for staged-only diffs, working-tree content for `--all`/unstaged diffs. The `maxContextChars` cap (default 100k characters) includes line numbers, tags, and truncation markers. A block is omitted if its framing and marker cannot fit.
 6. Fits the prompt within the model's prompt-token limit (for example, `gpt-4o-mini` allows 12,288 prompt tokens on some Copilot plans, so the 200k-character default is reduced to roughly 19k diff characters plus 6k context characters).
 7. Sends the VS Code prompt to Copilot Chat (`gpt-4o-mini`, temperature 0.1, max 400 tokens, non-streaming).
-8. Extracts the single ```` ```text ```` block (or the raw response) and prints it.
+8. Extracts the single ```` ```text ```` block (or the raw response) and checks the format before printing it.
 
 ## Limitations
 

@@ -56,20 +56,39 @@ struct ChatRequest<'a> {
 #[derive(Debug, Deserialize)]
 pub struct ChatResponse {
     pub model: Option<String>,
-    pub choices: Vec<Choice>,
+    choices: Vec<Choice>,
     #[serde(default)]
     pub usage: Option<Usage>,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct Choice {
-    pub message: ResponseMessage,
+struct Choice {
+    message: ResponseMessage,
+    finish_reason: Option<String>,
+}
+
+impl ChatResponse {
+    pub fn content(&self) -> Result<&str> {
+        let choice = self
+            .choices
+            .first()
+            .context("Copilot returned no choices")?;
+        match choice.finish_reason.as_deref() {
+            Some("length") => {
+                bail!("Copilot cut the message short. Increase --max-tokens and try again")
+            }
+            Some("content_filter") => {
+                bail!("Copilot filtered the response. Review the input with --print-prompt")
+            }
+            _ => Ok(choice.message.content.as_deref().unwrap_or_default()),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
-pub struct ResponseMessage {
+struct ResponseMessage {
     #[serde(default)]
-    pub content: Option<String>,
+    content: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -431,6 +450,31 @@ fn temperature_unsupported(body: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_incomplete_messages_before_they_can_be_committed() {
+        for (reason, hint) in [
+            ("length", "--max-tokens"),
+            ("content_filter", "--print-prompt"),
+        ] {
+            let response: ChatResponse = serde_json::from_value(serde_json::json!({
+                "choices": [{"finish_reason": reason, "message": {"content": "partial"}}]
+            }))
+            .unwrap();
+            assert!(response.content().unwrap_err().to_string().contains(hint));
+        }
+    }
+
+    #[test]
+    fn accepts_complete_messages_with_or_without_a_finish_reason() {
+        for reason in [Some("stop"), None] {
+            let response: ChatResponse = serde_json::from_value(serde_json::json!({
+                "choices": [{"finish_reason": reason, "message": {"content": "done"}}]
+            }))
+            .unwrap();
+            assert_eq!(response.content().unwrap(), "done");
+        }
+    }
 
     #[test]
     fn reads_oauth_token_from_apps_json() {

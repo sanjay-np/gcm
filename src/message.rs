@@ -1,3 +1,32 @@
+pub fn is_conventional(message: &str) -> bool {
+    let mut lines = message.lines();
+    let Some((prefix, description)) = lines.next().and_then(|line| line.split_once(": ")) else {
+        return false;
+    };
+    if description.trim().is_empty() || lines.next().is_some_and(|line| !line.trim().is_empty()) {
+        return false;
+    }
+
+    let prefix = prefix.strip_suffix('!').unwrap_or(prefix);
+    let kind = if let Some((kind, scope)) = prefix.split_once('(') {
+        let Some(scope) = scope.strip_suffix(')') else {
+            return false;
+        };
+        if scope.trim().is_empty() || scope.contains(['(', ')']) {
+            return false;
+        }
+        kind
+    } else {
+        prefix
+    };
+
+    // Projects can define their own types beyond feat and fix.
+    kind.starts_with(char::is_alphabetic)
+        && kind
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+}
+
 pub fn extract(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -55,7 +84,37 @@ fn cleanup(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::extract;
+    use super::{extract, is_conventional};
+
+    #[test]
+    fn accepts_conventional_types_scopes_and_breaking_changes() {
+        for message in [
+            "fix: handle empty inputs",
+            "feat(cli): add verbose mode",
+            "refactor!: remove legacy API",
+            "build(deps-dev)!: update toolchain\n\nBREAKING CHANGE: requires Rust 1.88",
+            "custom-type: support project conventions",
+        ] {
+            assert!(is_conventional(message), "{message}");
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_headers_and_missing_body_separator() {
+        for message in [
+            "Update dependencies",
+            "fix:no space",
+            "fix: ",
+            ": missing type",
+            "fix(): empty scope",
+            "fix(cli: missing bracket",
+            "feat!!: extra bang",
+            "Here is the message: fix: handle errors",
+            "fix: subject\nbody",
+        ] {
+            assert!(!is_conventional(message), "{message}");
+        }
+    }
 
     #[test]
     fn plain_message_is_returned_as_is() {

@@ -26,6 +26,7 @@ pub struct ContextFile {
 pub struct ChangeOptions {
     pub staged_only: bool,
     pub all: bool,
+    pub no_untracked: bool,
     pub include_context: bool,
     pub max_diff_chars: usize,
     pub max_total_chars: usize,
@@ -36,6 +37,18 @@ pub struct CollectedChanges {
     pub diff: String,
     pub context_files: Vec<ContextFile>,
     pub file_count: usize,
+    pub staged_only: bool,
+}
+
+impl CollectedChanges {
+    // Tuning the prompt or retrying must never pick up new files or switch
+    // from staged changes to the working tree while waiting for Copilot.
+    pub fn shrink_diff(&mut self, per_file: usize, total: usize) {
+        if self.diff.len() > per_file.min(total) {
+            let sections = split_diff_sections(&self.diff);
+            self.diff = truncate_diff(&sections, per_file, total);
+        }
+    }
 }
 
 pub fn discover(path: &Path) -> Result<Repo> {
@@ -47,7 +60,7 @@ pub fn discover(path: &Path) -> Result<Repo> {
 
     let root = run_git(path, &["rev-parse", "--show-toplevel"])
         .with_context(|| format!("not a git repository: {}", path.display()))?;
-    let root = PathBuf::from(root.trim());
+    let root = PathBuf::from(root.trim_end_matches(['\r', '\n']));
     if root.as_os_str().is_empty() {
         bail!("not a git repository: {}", path.display());
     }
@@ -107,34 +120,25 @@ impl CommitState {
 }
 
 pub fn collect_changes(root: &Path, options: ChangeOptions) -> Result<CollectedChanges> {
-    let has_head = has_head(root);
-    let staged_paths = list_paths(root, &["diff", "--cached", "--name-only", "-z"])?;
-    let has_staged = !staged_paths.is_empty();
+    let staged_only = !options.all
+        && !run_git(root, &["diff", "--cached", "--name-only", "-z", "--"])?.is_empty();
+    if options.staged_only && !staged_only {
+        bail!("no staged changes. Stage files with `git add <path>` first");
+    }
 
-    let mut use_index_context = false;
-    let mut diff = if options.staged_only {
-        if !has_staged {
-            bail!("no staged changes");
-        }
-        use_index_context = true;
-        run_git(root, &["diff", "--cached", "--no-color", "--no-ext-diff"])?
-    } else if options.all {
-        if has_head {
-            run_git(root, &["diff", "HEAD", "--no-color", "--no-ext-diff"])?
-        } else {
-            combine_diffs(root)?
-        }
-    } else if has_staged {
-        use_index_context = true;
-        run_git(root, &["diff", "--cached", "--no-color", "--no-ext-diff"])?
-    } else if has_head {
-        run_git(root, &["diff", "HEAD", "--no-color", "--no-ext-diff"])?
+    let base = if staged_only {
+        "--cached".to_owned()
+    } else if has_head(root) {
+        "HEAD".to_owned()
     } else {
-        combine_diffs(root)?
+        // Compare the working tree to the empty tree even before the first commit.
+        // Command::output closes stdin. Git computes the hash for this repo's format.
+        run_git(root, &["hash-object", "-t", "tree", "--stdin"])?
+            .trim()
+            .to_owned()
     };
-
-    let include_untracked = !options.staged_only && (options.all || !has_staged);
-    if include_untracked {
+    let mut diff = run_git(root, &["diff", "--no-color", "--no-ext-diff", &base, "--"])?;
+    if !staged_only && !options.no_untracked {
         let untracked = untracked_patches(root)?;
         if !untracked.is_empty() {
             if !diff.is_empty() && !diff.ends_with('\n') {
@@ -144,20 +148,12 @@ pub fn collect_changes(root: &Path, options: ChangeOptions) -> Result<CollectedC
         }
     }
 
-    if diff.trim().is_empty() {
-        return Ok(CollectedChanges {
-            diff: String::new(),
-            context_files: Vec::new(),
-            file_count: 0,
-        });
-    }
-
     let sections = split_diff_sections(&diff);
     let file_count = sections.len();
     let diff = truncate_diff(&sections, options.max_diff_chars, options.max_total_chars);
 
-    let context_files = if options.include_context {
-        collect_context(root, use_index_context, has_head)
+    let context_files = if options.include_context && file_count > 0 {
+        collect_context(root, &base, staged_only)
     } else {
         Vec::new()
     };
@@ -166,6 +162,7 @@ pub fn collect_changes(root: &Path, options: ChangeOptions) -> Result<CollectedC
         diff,
         context_files,
         file_count,
+        staged_only,
     })
 }
 
@@ -201,46 +198,12 @@ pub fn recent_commits(root: &Path, author: Option<&str>) -> Vec<String> {
     }
 }
 
-fn combine_diffs(root: &Path) -> Result<String> {
-    let parts = vec![
-        run_git(root, &["diff", "--cached", "--no-color", "--no-ext-diff"])?,
-        run_git(root, &["diff", "--no-color", "--no-ext-diff"])?,
-    ];
-    Ok(parts
-        .into_iter()
-        .filter(|part| !part.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join("\n"))
-}
-
-fn collect_context(root: &Path, use_index: bool, has_head: bool) -> Vec<ContextFile> {
-    let mut paths = Vec::new();
-    if use_index {
-        if let Ok(found) = list_paths(
-            root,
-            &["diff", "--cached", "--name-only", "--diff-filter=M", "-z"],
-        ) {
-            paths.extend(found);
-        }
-    } else if has_head {
-        if let Ok(found) = list_paths(
-            root,
-            &["diff", "HEAD", "--name-only", "--diff-filter=M", "-z"],
-        ) {
-            paths.extend(found);
-        }
-    } else {
-        if let Ok(found) = list_paths(
-            root,
-            &["diff", "--cached", "--name-only", "--diff-filter=M", "-z"],
-        ) {
-            paths.extend(found);
-        }
-        if let Ok(found) = list_paths(root, &["diff", "--name-only", "--diff-filter=M", "-z"]) {
-            paths.extend(found);
-        }
-    }
-
+fn collect_context(root: &Path, base: &str, use_index: bool) -> Vec<ContextFile> {
+    let mut paths = list_paths(
+        root,
+        &["diff", "--name-only", "--diff-filter=M", "-z", base, "--"],
+    )
+    .unwrap_or_default();
     paths.sort();
     paths.dedup();
 
@@ -471,6 +434,24 @@ mod tests {
         assert!(output.contains("bbbbbbbbbb"));
         assert!(output.contains(&"c".repeat(28)));
         assert_eq!(output.chars().count(), 90);
+    }
+
+    #[test]
+    fn smaller_model_limits_preserve_the_original_file_selection() {
+        let sections = vec![
+            format!("diff --git a/a b/a\n+{}\n", "π".repeat(200)),
+            format!("diff --git a/b b/b\n+{}\n", "x".repeat(200)),
+        ];
+        let mut changes = CollectedChanges {
+            diff: truncate_diff(&sections, 180, 300),
+            context_files: vec![],
+            file_count: 2,
+            staged_only: true,
+        };
+        for (per_file, total) in [(130, 250), (100, 220), (80, 120)] {
+            changes.shrink_diff(per_file, total);
+            assert_eq!(changes.diff, truncate_diff(&sections, per_file, total));
+        }
     }
 
     #[test]

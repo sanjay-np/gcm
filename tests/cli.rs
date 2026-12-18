@@ -371,3 +371,121 @@ fn maintenance_commands_bypass_git_and_reject_generation_flags() {
         assert_eq!(conflict.status.code(), Some(2));
     }
 }
+
+#[test]
+fn invalid_option_values_fail_before_repo_discovery() {
+    let elsewhere = tempfile::tempdir().unwrap();
+    for (flag, value) in [
+        ("--temperature", "-0.1"),
+        ("--temperature", "2.1"),
+        ("--temperature", "NaN"),
+        ("--max-tokens", "0"),
+        ("--model", "  "),
+        ("--instructions", ""),
+    ] {
+        let output = run(elsewhere.path(), &[flag, value, "--print-prompt"]);
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert!(stderr(&output).contains(flag));
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn all_before_first_commit_shows_only_the_final_working_tree() {
+    let repo = init_repo();
+    let root = repo.path();
+    write(root, "a", "staged version\n");
+    git(root, &["add", "a"]);
+    write(root, "a", "final version\n");
+    write(root, "b", "untracked version\n");
+
+    let output = run(root, &["-ap"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert_eq!(out.matches("diff --git a/a b/a").count(), 1);
+    assert!(!out.contains("staged version"));
+    assert!(out.contains("+final version"));
+    assert!(out.contains("+untracked version"));
+}
+
+#[test]
+fn no_untracked_keeps_the_selected_tracked_changes() {
+    let repo = init_repo();
+    let root = repo.path();
+    write(root, "a", "base\n");
+    commit_all(root, "initial");
+    write(root, "b", "local only\n");
+    let empty = run(root, &["-p", "--no-untracked"]);
+    assert_eq!(empty.status.code(), Some(1));
+    assert!(stderr(&empty).contains("omit --no-untracked"));
+
+    write(root, "a", "edited\n");
+    let fallback = run(root, &["-p", "--no-untracked"]);
+    assert!(stdout(&fallback).contains("+edited"));
+    assert!(!stdout(&fallback).contains("local only"));
+
+    git(root, &["add", "a"]);
+    write(root, "a", "latest\n");
+    let staged = run(root, &["-p", "--no-untracked"]);
+    assert!(stdout(&staged).contains("+edited"));
+    assert!(!stdout(&staged).contains("latest"));
+    let all = run(root, &["-ap", "--no-untracked"]);
+    assert!(stdout(&all).contains("+latest"));
+    assert!(!stdout(&all).contains("local only"));
+}
+
+#[test]
+fn verbose_preview_reports_scope_and_overrides_on_stderr_only() {
+    let repo = init_repo();
+    let root = repo.path();
+    write(root, "a", "change\n");
+    git(root, &["add", "a"]);
+    let plain = run(root, &["--staged", "--print-prompt"]);
+    let verbose = run(
+        root,
+        &["-spv", "-m", "demo", "-t", "0", "--max-tokens", "23"],
+    );
+    assert!(verbose.status.success(), "{}", stderr(&verbose));
+    assert_eq!(plain.stdout, verbose.stdout);
+    assert!(plain.stderr.is_empty());
+    assert!(stderr(&verbose).contains("staged changes only"));
+    assert!(stderr(&verbose).contains("Model: demo (temperature 0, max tokens 23)"));
+}
+
+#[test]
+fn repo_shortcut_handles_a_file_named_head() {
+    let repo = init_repo();
+    let root = repo.path();
+    write(root, "HEAD", "old\n");
+    commit_all(root, "initial");
+    write(root, "HEAD", "edited\n");
+    let elsewhere = tempfile::tempdir().unwrap();
+    let output = run(
+        elsewhere.path(),
+        &["-C", root.join("HEAD").to_str().unwrap(), "-p"],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stdout(&output).contains("+edited"));
+    assert!(stdout(&output).contains("// HEAD"));
+}
+
+#[test]
+fn conventional_commits_default_to_on_and_can_be_overridden() {
+    let repo = init_repo();
+    let root = repo.path();
+    write(root, "file", "change\n");
+    git(root, &["add", "file"]);
+
+    let check = |args: &[&str], enabled| {
+        let output = run(root, args);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(stdout(&output).contains("Conventional Commits"), enabled);
+    };
+    check(&["-p"], true);
+    check(&["-p", "--no-conventional"], false);
+    write(root, ".gcm.json", r#"{"conventional":false}"#);
+    check(&["-p"], false);
+    check(&["-p", "--conventional"], true);
+    let conflict = run(root, &["-p", "--conventional", "--no-conventional"]);
+    assert_eq!(conflict.status.code(), Some(2));
+}

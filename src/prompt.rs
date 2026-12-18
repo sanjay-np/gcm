@@ -34,11 +34,11 @@ You excel in interpreting the purpose behind code changes to craft succinct, cle
 2. Use the ORIGINAL CODE to understand the context of the CODE CHANGES. Use the line numbers to map the CODE CHANGES to the ORIGINAL CODE.
 3. Identify the purpose of the changes to answer the *why* for the commit messages, also considering the optionally provided RECENT USER COMMITS.
 4. Review the provided RECENT REPOSITORY COMMITS to identify established commit message conventions. Focus on the format and style, ignoring commit-specific details like refs, tags, and authors.
-5. Generate a thoughtful and succinct commit message for the given CODE CHANGES. It MUST follow the established writing conventions.
+5. Generate a thoughtful and succinct commit message for the given CODE CHANGES. Follow the repository's writing conventions unless the requested message format overrides them.
 6. Remove any meta information like issue references, tags, or author names from the commit message. The developer will add them.
 7. Now only show your message, wrapped with a single markdown ```text codeblock! Do not provide any explanations or details"#;
 
-const CONVENTIONAL_INSTRUCTION: &str = "Use the Conventional Commits specification for the commit message (for example `feat: ...`, `fix: ...`). Keep the subject concise and under 72 characters. Add a body only when it adds useful context.";
+const CONVENTIONAL_INSTRUCTION: &str = "Follow Conventional Commits even if recent commits use a different style. Start with `type: description` or `type(scope): description`, for example `fix(cli): handle missing input`. For breaking changes, add ! before the colon. Keep the subject under 72 characters. Separate any body or footers from the subject with a blank line.";
 
 pub fn build(options: &PromptOptions<'_>) -> Prompt {
     let mut user = String::new();

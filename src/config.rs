@@ -39,7 +39,7 @@ impl Default for Config {
             max_total_chars: DEFAULT_MAX_TOTAL_CHARS,
             max_context_chars: DEFAULT_MAX_CONTEXT_CHARS,
             include_context: true,
-            conventional: false,
+            conventional: true,
             instructions: Vec::new(),
         }
     }
@@ -136,6 +136,8 @@ impl Config {
         }
         if cli.conventional {
             self.conventional = true;
+        } else if cli.no_conventional {
+            self.conventional = false;
         }
         if cli.no_context {
             self.include_context = false;
@@ -147,9 +149,7 @@ impl Config {
         if self.model.trim().is_empty() {
             bail!("model must not be empty");
         }
-        if !self.temperature.is_finite() || !(0.0..=2.0).contains(&self.temperature) {
-            bail!("temperature must be between 0.0 and 2.0");
-        }
+        validate_temperature(self.temperature)?;
         if self.max_tokens == 0 {
             bail!("maxTokens must be greater than 0");
         }
@@ -164,6 +164,13 @@ impl Config {
         }
         Ok(())
     }
+}
+
+pub fn validate_temperature(value: f64) -> Result<()> {
+    if !(0.0..=2.0).contains(&value) {
+        bail!("temperature must be between 0.0 and 2.0");
+    }
+    Ok(())
 }
 
 fn read_config(mut file: File, path: &Path) -> Result<FileConfig> {
