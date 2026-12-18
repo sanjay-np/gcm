@@ -73,8 +73,10 @@ pub fn build(options: &PromptOptions<'_>) -> Prompt {
         if context_budget == 0 {
             break;
         }
-        let (block, used) = render_context(file, context_budget);
-        context_budget = context_budget.saturating_sub(used);
+        let Some(block) = render_context(file, context_budget) else {
+            break;
+        };
+        context_budget -= block.chars().count();
         user.push_str(&block);
     }
 
@@ -111,41 +113,33 @@ pub fn build(options: &PromptOptions<'_>) -> Prompt {
     }
 }
 
-fn render_context(file: &ContextFile, budget: usize) -> (String, usize) {
-    let closing = "</original-code>\n";
-    let mut block = String::new();
-    block.push_str("<original-code>\n");
-    block.push_str("# ORIGINAL CODE:\n");
-    block.push_str(&format!("// {}\n", file.path));
+fn render_context(file: &ContextFile, budget: usize) -> Option<String> {
+    const CLOSING: &str = "</original-code>\n";
+    const MARKER: &str = "... [context truncated]\n";
+    let mut block = format!("<original-code>\n# ORIGINAL CODE:\n// {}\n", file.path);
+    let mut available = budget.checked_sub(block.chars().count() + CLOSING.len())?;
 
-    let lines: Vec<&str> = file.content.split('\n').collect();
+    let lines: Vec<_> = file.content.split('\n').collect();
     let width = lines.len().to_string().len();
-    let mut used = block.chars().count();
-    let mut body = String::new();
-    let mut truncated = false;
-
+    // Each numbered line adds its padded number, ": " and a newline.
+    let full_size = file.content.chars().count() + 1 + lines.len() * (width + 2);
+    let truncated = full_size > available;
+    if truncated {
+        available = available.checked_sub(MARKER.len())?;
+    }
     for (index, line) in lines.iter().enumerate() {
-        let numbered = format!("{:>width$}: {line}\n", index + 1, width = width);
-        let numbered_len = numbered.chars().count();
-        if used + numbered_len > budget {
-            truncated = true;
+        let size = width + 3 + line.chars().count();
+        if size > available {
             break;
         }
-        used += numbered_len;
-        body.push_str(&numbered);
+        block.push_str(&format!("{:>width$}: {line}\n", index + 1));
+        available -= size;
     }
-
     if truncated {
-        let marker = "... [context truncated]\n";
-        body.push_str(marker);
-        used += marker.chars().count();
+        block.push_str(MARKER);
     }
-
-    block.push_str(&body);
-    block.push_str(closing);
-    used += closing.chars().count();
-
-    (block, used)
+    block.push_str(CLOSING);
+    Some(block)
 }
 
 #[cfg(test)]
@@ -230,9 +224,17 @@ mod tests {
             content,
         }];
         let mut options = sample_options(&[], &[], &context, &[], false);
-        options.max_context_chars = 80;
+        options.max_context_chars = 110;
         let prompt = build(&options);
 
         assert!(prompt.user.contains("... [context truncated]"));
+        for limit in 0..=110 {
+            options.max_context_chars = limit;
+            let prompt = build(&options);
+            let (_, changes) = prompt.user.split_once("<changes>\n").unwrap();
+            let (blocks, _) = changes.split_once("<code-changes>").unwrap();
+            assert!(blocks.chars().count() <= limit);
+            assert!(blocks.is_empty() || blocks.ends_with("</original-code>\n"));
+        }
     }
 }

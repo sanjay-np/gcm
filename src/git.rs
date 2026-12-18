@@ -1,9 +1,10 @@
-use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
+
+use crate::worktree;
 
 const MAX_UNTRACKED_FILE_SIZE: u64 = 1024 * 1024;
 const MAX_CONTEXT_FILE_SIZE: u64 = 512 * 1024;
@@ -56,18 +57,53 @@ pub fn discover(path: &Path) -> Result<Repo> {
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| root.display().to_string());
 
-    let branch = run_git(&root, &["rev-parse", "--abbrev-ref", "HEAD"])
+    let branch = run_git(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
         .map(|value| value.trim().to_string())
-        .unwrap_or_default();
-    let branch = if branch.is_empty() || branch == "HEAD" {
-        run_git(&root, &["rev-parse", "--short", "HEAD"])
-            .map(|value| format!("detached at {}", value.trim()))
-            .unwrap_or_else(|_| "main".to_string())
-    } else {
-        branch
-    };
+        .or_else(|_| {
+            run_git(&root, &["rev-parse", "--short", "HEAD"])
+                .map(|value| format!("detached at {}", value.trim()))
+        })?;
 
     Ok(Repo { root, name, branch })
+}
+
+#[derive(PartialEq, Eq)]
+pub struct CommitState {
+    branch: Option<String>,
+    head: Option<String>,
+    tree: String,
+}
+
+impl CommitState {
+    pub fn capture(root: &Path) -> Result<Self> {
+        Ok(Self {
+            // Detached HEAD has no branch. An unborn branch has no commit.
+            branch: run_git(root, &["symbolic-ref", "--quiet", "HEAD"]).ok(),
+            head: run_git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).ok(),
+            tree: run_git(root, &["write-tree"])?,
+        })
+    }
+
+    pub fn commit(self, root: &Path, message: &str) -> Result<()> {
+        if self != Self::capture(root)? {
+            bail!(
+                "HEAD or the staged files changed during generation. Review git status and rerun gcm --autocommit"
+            );
+        }
+
+        // Pass the entire message as one literal argument. Keep Git's normal
+        // hooks, signing settings and diagnostics.
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["commit", "--quiet", "-m", message])
+            .status()
+            .context("failed to run git commit")?;
+        if !status.success() {
+            bail!("git commit failed ({status})");
+        }
+        Ok(())
+    }
 }
 
 pub fn collect_changes(root: &Path, options: ChangeOptions) -> Result<CollectedChanges> {
@@ -213,7 +249,7 @@ fn collect_context(root: &Path, use_index: bool, has_head: bool) -> Vec<ContextF
         let content = if use_index {
             run_git(root, &["show", &format!(":{path}")]).ok()
         } else {
-            read_text_file(&root.join(&path))
+            read_text_file(root, Path::new(&path))
         };
 
         let Some(content) = content else {
@@ -229,18 +265,15 @@ fn collect_context(root: &Path, use_index: bool, has_head: bool) -> Vec<ContextF
     files
 }
 
-fn read_text_file(path: &Path) -> Option<String> {
-    let metadata = fs::metadata(path).ok()?;
-    if metadata.len() > MAX_CONTEXT_FILE_SIZE {
+fn read_text_file(root: &Path, path: &Path) -> Option<String> {
+    let file = worktree::open_regular(root, path).ok()??;
+    if file.metadata().ok()?.len() > MAX_CONTEXT_FILE_SIZE {
         return None;
     }
-
-    let mut file = fs::File::open(path).ok()?;
     let mut buffer = Vec::new();
-    file.read_to_end(&mut buffer).ok()?;
-    if buffer.iter().take(8000).any(|byte| *byte == 0) {
-        return None;
-    }
+    file.take(MAX_CONTEXT_FILE_SIZE + 1)
+        .read_to_end(&mut buffer)
+        .ok()?;
     Some(String::from_utf8_lossy(&buffer).into_owned())
 }
 
@@ -301,48 +334,34 @@ fn split_diff_sections(diff: &str) -> Vec<String> {
 fn truncate_diff(sections: &[String], max_diff_chars: usize, max_total_chars: usize) -> String {
     let mut output = String::new();
     let mut remaining_budget = max_total_chars;
-    let mut omitted = 0usize;
 
     for (index, section) in sections.iter().enumerate() {
         if remaining_budget == 0 {
-            omitted = sections.len() - index;
             break;
         }
 
-        // Give each file a fair share of what is left so a huge file early in
-        // the diff (for example a lockfile) cannot starve the files after it.
+        // Count the truncation marker as part of the file's share.
         let remaining_sections = sections.len() - index;
         let fair_share = (remaining_budget / remaining_sections).max(1);
         let limit = max_diff_chars.min(fair_share);
-        let (part, _) = truncate_chars(section, limit);
-        let part_len = part.chars().count();
-        output.push_str(&part);
-        remaining_budget = remaining_budget.saturating_sub(part_len);
-    }
-
-    if omitted > 0 {
-        if !output.ends_with('\n') {
-            output.push('\n');
+        if let Some((offset, _)) = section.char_indices().nth(limit) {
+            const MARKER: &str = "\n... [diff truncated]\n";
+            let prefix = &section[..offset];
+            if limit > MARKER.len() {
+                output.extend(prefix.chars().take(limit - MARKER.len()));
+                output.push_str(MARKER);
+            } else {
+                // Even the marker would crowd out the entire diff.
+                output.push_str(prefix);
+            }
+            remaining_budget -= limit;
+        } else {
+            output.push_str(section);
+            remaining_budget -= section.chars().count();
         }
-        output.push_str(&format!(
-            "... [diff truncated: {omitted} file(s) omitted]\n"
-        ));
     }
 
     output
-}
-
-fn truncate_chars(text: &str, max: usize) -> (String, bool) {
-    if text.chars().count() <= max {
-        return (text.to_string(), false);
-    }
-
-    let mut output: String = text.chars().take(max).collect();
-    if !output.ends_with('\n') {
-        output.push('\n');
-    }
-    output.push_str("... [diff truncated]\n");
-    (output, true)
 }
 
 fn untracked_patches(root: &Path) -> Result<String> {
@@ -350,8 +369,10 @@ fn untracked_patches(root: &Path) -> Result<String> {
     let mut patches = String::new();
 
     for relative in output.split('\0').filter(|path| !path.is_empty()) {
-        let path = root.join(relative);
-        let metadata = match fs::metadata(&path) {
+        let Ok(Some(file)) = worktree::open_regular(root, Path::new(relative)) else {
+            continue;
+        };
+        let metadata = match file.metadata() {
             Ok(metadata) => metadata,
             Err(_) => continue,
         };
@@ -364,10 +385,15 @@ fn untracked_patches(root: &Path) -> Result<String> {
             continue;
         }
 
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(_) => continue,
-        };
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_UNTRACKED_FILE_SIZE + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() > MAX_UNTRACKED_FILE_SIZE as usize
+        {
+            continue;
+        }
 
         if bytes.iter().take(8000).any(|byte| *byte == 0) {
             patches.push_str(&format!(
@@ -409,6 +435,7 @@ fn untracked_patches(root: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn splits_diff_sections_on_headers() {
@@ -421,26 +448,29 @@ mod tests {
 
     #[test]
     fn truncates_each_section() {
-        let sections = vec!["a".repeat(10), "b".repeat(10)];
-        let output = truncate_diff(&sections, 5, 100);
-        assert!(output.contains("... [diff truncated]"));
+        let sections = vec!["a".repeat(80), "b".repeat(80)];
+        let output = truncate_diff(&sections, 40, 100);
         assert_eq!(output.matches("... [diff truncated]").count(), 2);
+        assert_eq!(output.chars().count(), 80);
     }
 
     #[test]
-    fn truncates_total_output() {
-        let sections = vec!["a".repeat(10), "b".repeat(10), "c".repeat(10)];
-        let output = truncate_diff(&sections, 100, 12);
-        assert!(output.contains("file(s) omitted"));
+    fn truncates_total_output_even_for_tiny_budgets() {
+        let sections = vec!["α".repeat(100), "b".repeat(100), "🦀".repeat(100)];
+        for limit in 0..=300 {
+            let output = truncate_diff(&sections, 100, limit);
+            assert_eq!(output.chars().count(), limit);
+        }
     }
 
     #[test]
     fn fair_share_keeps_later_files() {
         let sections = vec!["a".repeat(100), "b".repeat(10), "c".repeat(100)];
         let output = truncate_diff(&sections, 100, 90);
-        assert!(output.contains(&"a".repeat(30)));
+        assert!(output.starts_with("aaaaaaaa"));
         assert!(output.contains("bbbbbbbbbb"));
         assert!(output.contains(&"c".repeat(28)));
+        assert_eq!(output.chars().count(), 90);
     }
 
     #[test]

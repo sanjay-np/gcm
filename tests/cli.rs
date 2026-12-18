@@ -42,11 +42,12 @@ fn commit_all(dir: &Path, message: &str) {
 }
 
 fn run(dir: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_commit-message"))
+    Command::new(env!("CARGO_BIN_EXE_gcm"))
         .current_dir(dir)
+        .env("XDG_CONFIG_HOME", dir.join(".git/test-config"))
         .args(args)
         .output()
-        .expect("run commit-message")
+        .expect("run gcm")
 }
 
 fn stdout(output: &Output) -> String {
@@ -59,12 +60,12 @@ fn stderr(output: &Output) -> String {
 
 #[test]
 fn help_works() {
-    let output = Command::new(env!("CARGO_BIN_EXE_commit-message"))
+    let output = Command::new(env!("CARGO_BIN_EXE_gcm"))
         .arg("--help")
         .output()
         .unwrap();
     assert!(output.status.success());
-    assert!(stdout(&output).contains("commit-message"));
+    assert!(stdout(&output).contains("gcm"));
 }
 
 #[test]
@@ -187,7 +188,7 @@ fn project_config_instructions_are_used() {
     let repo = init_repo();
     write(
         repo.path(),
-        ".commit-message.json",
+        ".gcm.json",
         r#"{"instructions":["Use imperative mood"],"conventional":true}"#,
     );
     write(repo.path(), "a.txt", "one\n");
@@ -229,4 +230,144 @@ fn repo_flag_points_at_another_repository() {
     let output = run(elsewhere.path(), &["--print-prompt", "--repo", &repo_arg]);
     assert!(output.status.success(), "stderr: {}", stderr(&output));
     assert!(stdout(&output).contains("+two"));
+}
+
+#[test]
+fn autocommit_requires_staged_changes_before_authentication() {
+    let repo = init_repo();
+    write(repo.path(), "notes.txt", "local\n");
+    let output = run(repo.path(), &["--autocommit"]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("no staged changes"));
+    assert_eq!(
+        git(repo.path(), &["status", "--porcelain"]),
+        "?? notes.txt\n"
+    );
+}
+
+#[test]
+fn autocommit_rejects_incompatible_modes() {
+    let repo = init_repo();
+    for mode in ["--all", "--print-prompt", "--list-models"] {
+        let output = run(repo.path(), &["-c", mode]);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(stderr(&output).contains("cannot be used with"));
+    }
+}
+
+#[test]
+fn reports_unborn_and_detached_branches() {
+    let repo = init_repo();
+    let root = repo.path();
+    git(root, &["symbolic-ref", "HEAD", "refs/heads/feature/new"]);
+    write(root, "file", "first\n");
+    let output = run(root, &["--print-prompt"]);
+    assert!(stdout(&output).contains("Branch name: feature/new\n"));
+
+    commit_all(root, "initial");
+    git(root, &["checkout", "-q", "--detach"]);
+    let hash = git(root, &["rev-parse", "--short", "HEAD"]);
+    write(root, "file", "second\n");
+    let output = run(root, &["--print-prompt"]);
+    assert!(stdout(&output).contains(&format!("Branch name: detached at {hash}")));
+}
+
+#[cfg(unix)]
+#[test]
+fn never_reads_link_targets_for_patches_context_or_project_config() {
+    use std::os::unix::fs::symlink;
+    let repo = init_repo();
+    let root = repo.path();
+    let outside = tempfile::tempdir().unwrap();
+    write(
+        outside.path(),
+        "data",
+        r#"{"instructions":["EXTERNAL_MARKER"]}"#,
+    );
+    let target = outside.path().join("data");
+
+    symlink("old", root.join("tracked")).unwrap();
+    commit_all(root, "add link");
+    fs::remove_file(root.join("tracked")).unwrap();
+    for path in ["tracked", "untracked", ".gcm.json", ".commit-message.json"] {
+        symlink(&target, root.join(path)).unwrap();
+    }
+    write(root, "regular", "actual change\n");
+    let output = run(root, &["--print-prompt"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    assert!(out.contains("actual change"));
+    assert!(out.contains("diff --git a/tracked"));
+    assert!(!out.contains("EXTERNAL_MARKER"));
+    assert!(!out.contains("// tracked"));
+    assert!(!out.contains("diff --git a/untracked"));
+}
+
+#[test]
+fn new_config_names_take_precedence_over_legacy_names() {
+    let repo = init_repo();
+    let root = repo.path();
+    write(
+        root,
+        ".git/test-config/commit-message/config.json",
+        r#"{"instructions":["old global"]}"#,
+    );
+    write(
+        root,
+        ".commit-message.json",
+        r#"{"instructions":["old local"]}"#,
+    );
+    write(root, "a", "staged\n");
+    git(root, &["add", "a"]);
+    let old = stdout(&run(root, &["--print-prompt"]));
+    assert!(old.contains("old global") && old.contains("old local"));
+    write(
+        root,
+        ".git/test-config/gcm/config.json",
+        r#"{"instructions":["new global"]}"#,
+    );
+    write(root, ".gcm.json", r#"{"instructions":["new local"]}"#);
+    let new = stdout(&run(root, &["--print-prompt"]));
+    assert!(new.contains("new global") && new.contains("new local"));
+    assert!(!new.contains("old global") && !new.contains("old local"));
+}
+
+#[test]
+fn prompt_respects_unicode_diff_and_context_limits() {
+    let repo = init_repo();
+    let root = repo.path();
+    write(
+        root,
+        ".gcm.json",
+        r#"{"maxDiffChars":80,"maxTotalChars":140,"maxContextChars":100}"#,
+    );
+    write(root, "first", "old\n");
+    write(root, "second", "old\n");
+    commit_all(root, "initial");
+    for path in ["first", "second"] {
+        write(root, path, &"π🦀\n".repeat(100));
+    }
+    let output = run(root, &["--print-prompt"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let out = stdout(&output);
+    let (_, changes) = out.split_once("<changes>\n").unwrap();
+    let (context, rest) = changes.split_once("<code-changes>").unwrap();
+    let (_, diff) = rest.split_once("```diff\n").unwrap();
+    let (diff, _) = diff.split_once("\n```").unwrap();
+    assert!(context.contains("[context truncated]"));
+    assert!(context.chars().count() <= 100);
+    assert!(diff.chars().count() <= 140);
+    assert_eq!(diff.matches("[diff truncated]").count(), 2);
+}
+
+#[test]
+fn maintenance_commands_bypass_git_and_reject_generation_flags() {
+    let elsewhere = tempfile::tempdir().unwrap();
+    for command in ["update", "uninstall"] {
+        let help = run(elsewhere.path(), &[command, "--help"]);
+        assert!(help.status.success());
+        assert!(stdout(&help).contains(&format!("gcm {command}")));
+        let conflict = run(elsewhere.path(), &["--autocommit", command]);
+        assert_eq!(conflict.status.code(), Some(2));
+    }
 }

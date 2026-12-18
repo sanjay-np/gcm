@@ -1,14 +1,31 @@
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Install the latest release or rebuild the original Cargo checkout.
+    Update {
+        /// For Cargo installs, rebuild local files without pulling from Git.
+        #[arg(long)]
+        local: bool,
+    },
+
+    /// Remove this installation of gcm and keep configuration files.
+    Uninstall,
+}
 
 #[derive(Debug, Parser)]
 #[command(
-    name = "commit-message",
+    name = "gcm",
     version,
+    args_conflicts_with_subcommands = true,
     about = "Generate a git commit message with GitHub Copilot"
 )]
 pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<Command>,
+
     /// Only use staged changes.
     #[arg(short, long, conflicts_with = "all")]
     pub staged: bool,
@@ -16,6 +33,10 @@ pub struct Cli {
     /// Use all changes: staged, unstaged, and untracked.
     #[arg(short, long)]
     pub all: bool,
+
+    /// Commit staged changes with the generated message, without prompting.
+    #[arg(short = 'c', long, alias = "auto-commit", conflicts_with_all = ["all", "print_prompt", "list_models"])]
+    pub autocommit: bool,
 
     /// Path inside the git repository.
     #[arg(long, value_name = "PATH", default_value = ".")]
@@ -46,7 +67,7 @@ pub struct Cli {
     pub no_context: bool,
 
     /// Print the prompt and exit without calling Copilot.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "list_models")]
     pub print_prompt: bool,
 
     /// List available Copilot models and exit.

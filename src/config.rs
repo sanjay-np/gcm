@@ -1,11 +1,13 @@
 use std::env;
-use std::fs;
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::cli::Cli;
+use crate::worktree;
 
 const DEFAULT_MODEL: &str = "gpt-4o-mini";
 const DEFAULT_TEMPERATURE: f64 = 0.1;
@@ -61,14 +63,30 @@ impl Config {
     pub fn load(repo_root: &Path, cli: &Cli) -> Result<Self> {
         let mut config = Config::default();
 
-        for path in global_config_paths() {
-            if let Some(file) = read_config(&path)? {
-                config.apply_file(file);
+        if let Some(dir) = global_config_dir() {
+            for name in ["gcm", "commit-message"] {
+                let path = dir.join(name).join("config.json");
+                match File::open(&path) {
+                    Ok(file) => {
+                        config.apply_file(read_config(file, &path)?);
+                        break;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    Err(err) => {
+                        return Err(err)
+                            .with_context(|| format!("failed to open {}", path.display()));
+                    }
+                }
             }
         }
 
-        if let Some(file) = read_config(&repo_root.join(".commit-message.json"))? {
-            config.apply_file(file);
+        for name in [".gcm.json", ".commit-message.json"] {
+            if let Some(file) = worktree::open_regular(repo_root, Path::new(name))
+                .with_context(|| format!("failed to open {name}"))?
+            {
+                config.apply_file(read_config(file, &repo_root.join(name))?);
+                break;
+            }
         }
 
         config.apply_cli(cli);
@@ -148,33 +166,19 @@ impl Config {
     }
 }
 
-fn read_config(path: &Path) -> Result<Option<FileConfig>> {
-    let contents = match fs::read_to_string(path) {
-        Ok(contents) => contents,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
-    };
-    let config = serde_json::from_str(&contents)
-        .with_context(|| format!("invalid config file: {}", path.display()))?;
-    Ok(Some(config))
+fn read_config(mut file: File, path: &Path) -> Result<FileConfig> {
+    let mut contents = String::new();
+    file.read_to_string(&mut contents)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    serde_json::from_str(&contents)
+        .with_context(|| format!("invalid config file: {}", path.display()))
 }
 
-fn global_config_paths() -> Vec<PathBuf> {
-    if let Some(xdg) = env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
-        return vec![
-            PathBuf::from(xdg)
-                .join("commit-message")
-                .join("config.json"),
-        ];
-    }
-    match dirs::home_dir() {
-        Some(home) => vec![
-            home.join(".config")
-                .join("commit-message")
-                .join("config.json"),
-        ],
-        None => Vec::new(),
-    }
+fn global_config_dir() -> Option<PathBuf> {
+    env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir().map(|home| home.join(".config")))
 }
 
 #[cfg(test)]
