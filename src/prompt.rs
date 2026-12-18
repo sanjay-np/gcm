@@ -36,9 +36,20 @@ You excel in interpreting the purpose behind code changes to craft succinct, cle
 4. Review the provided RECENT REPOSITORY COMMITS to identify established commit message conventions. Focus on the format and style, ignoring commit-specific details like refs, tags, and authors.
 5. Generate a thoughtful and succinct commit message for the given CODE CHANGES. Follow the repository's writing conventions unless the requested message format overrides them.
 6. Remove any meta information like issue references, tags, or author names from the commit message. Only include a reference when explicitly requested in custom instructions.
-7. Now only show your message, wrapped with a single markdown ```text codeblock! Do not provide any explanations or details"#;
+7. Now only show your message, wrapped with a single markdown ```text codeblock! Include the full requested message and no commentary outside the code block."#;
 
-const CONVENTIONAL_INSTRUCTION: &str = "Follow Conventional Commits even if recent commits use a different style. Start with `type: description` or `type(scope): description`, for example `fix(cli): handle missing input`. For breaking changes, add ! before the colon. Keep the subject under 72 characters. Separate any body or footers from the subject with a blank line.";
+const CONVENTIONAL_INSTRUCTION: &str = "Follow Conventional Commits even if recent commits use a different style. Start with `type: description` or `type(scope): description`, for example `fix(cli): handle missing input`. For breaking changes, add ! before the colon. Use a concise imperative subject under 72 characters with no final period. Separate any body or footers from the subject with a blank line.";
+
+const BULLET_INSTRUCTION: &str = "Include a body after exactly one blank line. Summarize distinct changes as consecutive, unindented bullet points starting with `- `. Use one complete sentence per line, starting with a capitalized past-tense verb such as Added, Fixed or Improved and ending with a period. Use the requested language. One bullet is enough for a small change. For broader changes, aim for 3 to 5 bullets. Include only facts supported by the diff. Put any requested footers after a blank line.";
+
+const FORMAT_EXAMPLE: &str =
+    "Use this example for formatting only. Choose the type and content from the actual changes.
+```text
+fix: preserve search filters during navigation
+
+- Restored the selected filters when users returned to the results page.
+- Added a regression test for back navigation.
+```";
 
 pub fn customize(
     cli: &crate::Cli,
@@ -50,10 +61,14 @@ pub fn customize(
     let instructions = &mut config.instructions;
     if cli.short {
         instructions.push("Return only a single subject line without a body or footers.".into());
-    }
-    if cli.detailed {
-        instructions
-            .push("Include a body explaining what changed and why after a blank line.".into());
+    } else if cli.bulleted_body(config.conventional) {
+        instructions.push(BULLET_INSTRUCTION.into());
+        if config.conventional {
+            instructions.push(FORMAT_EXAMPLE.into());
+        }
+        if cli.detailed {
+            instructions.push("Explain the motivation and impact of each change in the bullets when supported by the diff.".into());
+        }
     }
     if let Some(language) = &cli.language {
         instructions.push(format!(
@@ -195,7 +210,7 @@ pub fn build(options: &PromptOptions<'_>) -> Prompt {
         "DO NOT COPY commits from RECENT COMMITS, but use it as reference for the commit style.\n",
     );
     user.push_str("ONLY return a single markdown code block, NO OTHER PROSE!\n");
-    user.push_str("```text\ncommit message goes here\n```\n");
+
     user.push_str("</reminder>\n");
 
     let mut instructions: Vec<&str> = options.instructions.iter().map(String::as_str).collect();

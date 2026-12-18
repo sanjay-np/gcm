@@ -8,6 +8,9 @@ By default, `gcm` sends staged changes and recent commit subjects to Copilot and
 $ git add -p
 $ gcm
 feat: validate name input in greet function
+
+- Trimmed whitespace from names before formatting the greeting.
+- Added tests for empty names and names containing only spaces.
 ```
 
 ## How it mirrors VS Code
@@ -181,6 +184,10 @@ The CLI skips common credential files such as `.env`, `.env.*`, `.npmrc`, `id_rs
 
 ### Control the message
 
+By default, `gcm` generates an imperative Conventional Commit subject, a blank line and a list of changes. Each bullet starts with `- ` and describes one change in the past tense. A small change can have one bullet. For broader changes, the prompt asks for three to five when the diff supports them.
+
+Use `--short` for just the subject or `--detailed` for more context about the reasons and impact. With `--no-conventional`, the repository’s own style applies unless you explicitly request a format.
+
 ```sh
 gcm --short --type fix --scope auth
 gcm --detailed --language es
@@ -192,7 +199,7 @@ The CLI suggests a scope when the paths point to one area and asks Copilot to ch
 Use `--count` for one to five suggestions. Each requires its own request and can incur additional usage. Alternatives print with `---` separators. Choose a single message before committing, copying or editing. With `--json`, generation returns an object like this one.
 
 ```json
-{"messages":["fix(auth): handle expired sessions"],"committed":false,"amended":false}
+{"messages":["fix(auth): handle expired sessions\n\n- Redirected users to sign in again when their session expired."],"committed":false,"amended":false}
 ```
 
 `--preview --json` returns `source`, `files` and `omitted`. `-p --json` returns `prompt`. `gcm models --json` returns an array of model IDs. Diagnostics go to stderr. Set `NO_COLOR` to disable colored status messages.
@@ -214,7 +221,7 @@ For the current Zsh session, run `source <(gcm completions zsh)` after enabling 
 
 By default, `gcm` asks Copilot for a Conventional Commit and checks the result before printing or committing it. The subject must use `type: description` or `type(scope): description`. A breaking change can include `!` before the colon, as in `feat(api)!: remove the legacy endpoint`. Separate any body or footers from the subject with a blank line.
 
-If a generated message fails validation, `gcm` requests one correction. A second failure leaves the staged changes in place. An invalid manual edit never triggers an automatic retry. Use `--no-conventional` for one run or set `"conventional": false` in your configuration to disable the requirement. Use `--conventional` to override that setting.
+The CLI checks the structure of generated bullets and leaves wording and tense to Copilot. You can change the body in your editor. If a generated message fails validation, `gcm` requests one correction. A second failure leaves the staged changes in place. An invalid manual edit never triggers an automatic retry. Use `--no-conventional` for one run or set `"conventional": false` in your configuration to disable the requirement. Use `--conventional` to override that setting.
 
 ### Autocommit
 
@@ -244,7 +251,7 @@ Autocommit requires staged changes unless you pass `--amend`. It also stops if g
 | `--preview` | List included and omitted files offline |
 | `--exclude <PATTERN>` | Omit matching paths from the prompt (repeatable) |
 | `--short` | Require a subject line only |
-| `--detailed` | Require a message body |
+| `--detailed` | Explain the reasons and impact in the summary bullets |
 | `--type <TYPE>` | Require a Conventional Commit type such as `fix` |
 | `--scope <SCOPE>` | Require a Conventional Commit scope such as `auth` |
 | `--language <LANG>` | Request a language from Copilot |

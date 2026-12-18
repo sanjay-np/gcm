@@ -264,7 +264,7 @@ fn suggestion(
     loop {
         let raw = generate(&request)?;
         let text = raw.trim().to_owned();
-        let result = message::validate(&text, cli, config.conventional).and_then(|_| {
+        let result = message::validate_generated(&text, cli, config.conventional).and_then(|_| {
             if messages.contains(&text) || last == text.lines().next() {
                 bail!("generate a distinct alternative");
             }
@@ -486,7 +486,8 @@ mod tests {
         let root = repo.path();
         fs::write(root.join("file"), "unstaged\n").unwrap();
         fs::write(root.join("other"), "untracked\n").unwrap();
-        let message = "feat: add file\n\nKeep $HOME and `example` literal.";
+        let message =
+            "feat: add file\n\n- Added the staged file.\n- Kept $HOME and `example` literal.";
         run_in_repo(&cli, |_, _, changes| {
             assert!(changes.diff.contains("+staged"));
             assert!(!changes.diff.contains("unstaged"));
@@ -525,12 +526,12 @@ mod tests {
         let result = run_in_repo(&cli, |_, _, _| {
             fs::write(root.join("file"), "different\n").unwrap();
             git(root, &["add", "file"]);
-            Ok("test: stale".into())
+            Ok("test: stale\n\n- Added a file.".into())
         });
         assert!(result.unwrap_err().to_string().contains("rerun gcm"));
         let result = run_in_repo(&cli, |_, _, _| {
             git(root, &["symbolic-ref", "HEAD", "refs/heads/other"]);
-            Ok("test: stale".into())
+            Ok("test: stale\n\n- Added a file.".into())
         });
         assert!(result.unwrap_err().to_string().contains("rerun gcm"));
         assert_eq!(git(root, &["status", "--porcelain"]), "A  file\n");
@@ -548,7 +549,10 @@ mod tests {
         fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
         git(root, &["config", "core.hooksPath", hooks.to_str().unwrap()]);
-        let err = run_in_repo(&cli, |_, _, _| Ok("test: rejected".into())).unwrap_err();
+        let err = run_in_repo(&cli, |_, _, _| {
+            Ok("test: rejected\n\n- Added a file.".into())
+        })
+        .unwrap_err();
         assert!(err.to_string().contains("git commit failed"));
         assert_eq!(git(root, &["status", "--porcelain"]), "A  file\n");
     }
@@ -559,7 +563,11 @@ mod tests {
         assert!(run_in_repo(&cli, |_, _, _| Ok("  ".into())).is_err());
         assert!(run_in_repo(&cli, |_, _, _| bail!("offline")).is_err());
         cli.autocommit = false;
-        run_in_repo(&cli, |_, _, _| Ok("test: preview".into())).unwrap();
+        run_in_repo(
+            &cli,
+            |_, _, _| Ok("test: preview\n\n- Added a file.".into()),
+        )
+        .unwrap();
         assert_eq!(git(repo.path(), &["status", "--porcelain"]), "A  file\n");
     }
 
@@ -621,12 +629,16 @@ mod tests {
         run_in_repo(&cli, |_, _, changes| {
             assert!(changes.diff.contains("+staged"));
             assert!(!changes.diff.contains("pending") && !changes.diff.contains("later"));
-            Ok("feat: preview".into())
+            Ok("feat: preview\n\n- Added a file.".into())
         })
         .unwrap();
         assert_eq!(git(root, &["log", "-1", "--format=%s"]), "original\n");
         cli.autocommit = true;
-        run_in_repo(&cli, |_, _, _| Ok("feat: amended".into())).unwrap();
+        run_in_repo(
+            &cli,
+            |_, _, _| Ok("feat: amended\n\n- Added a file.".into()),
+        )
+        .unwrap();
         assert_eq!(git(root, &["log", "-1", "--format=%s"]), "feat: amended\n");
         assert_eq!(git(root, &["rev-parse", "HEAD^{tree}"]), tree);
         assert_eq!(git(root, &["show", ":file"]), "pending\n");
@@ -639,9 +651,12 @@ mod tests {
         cli.autocommit = false;
         cli.interactive = true;
         for input in ["q\n", ""] {
-            let output =
-                run_with_input(&cli, |_, _, _| Ok("test: cancel".into()), input.as_bytes())
-                    .unwrap();
+            let output = run_with_input(
+                &cli,
+                |_, _, _| Ok("test: cancel\n\n- Added a file.".into()),
+                input.as_bytes(),
+            )
+            .unwrap();
             assert!(output.is_empty());
             assert_eq!(git(repo.path(), &["status", "--porcelain"]), "A  file\n");
         }
@@ -651,12 +666,12 @@ mod tests {
             |_, _, changes| {
                 attempts += 1;
                 assert!(changes.diff.contains("+staged"));
-                Ok(format!("feat: attempt {attempts}"))
+                Ok(format!("feat: attempt {attempts}\n\n- Added a file."))
             },
             "r\n\n".as_bytes(),
         )
         .unwrap();
-        assert_eq!(msg, "feat: attempt 2");
+        assert_eq!(msg, "feat: attempt 2\n\n- Added a file.");
         assert_eq!(
             git(repo.path(), &["log", "-1", "--format=%s"]),
             "feat: attempt 2\n"
@@ -701,6 +716,35 @@ mod tests {
     }
 
     #[test]
+    fn default_generation_corrects_a_missing_summary_before_committing() {
+        let (repo, mut cli) = staged_repo();
+        cli.conventional = true;
+        let expected = "feat: enhance commit message generation and privacy features\n\n- Introduced a privacy filter for sensitive files.\n- Added tests for excluded files.";
+        let mut calls = 0;
+        let output = run_in_repo(&cli, |_, config, _| {
+            calls += 1;
+            if calls == 1 {
+                return Ok("feat: enhance commit message generation and privacy features".into());
+            }
+            assert!(
+                config
+                    .instructions
+                    .last()
+                    .unwrap()
+                    .contains("starting with `- `")
+            );
+            Ok(expected.into())
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(output, expected);
+        assert_eq!(
+            git(repo.path(), &["log", "-1", "--format=%B"]).trim(),
+            expected
+        );
+    }
+
+    #[test]
     fn retries_only_once_and_does_not_commit_invalid_output() {
         let (repo, mut cli) = staged_repo();
         cli.detailed = true;
@@ -732,7 +776,10 @@ mod tests {
                 r#"sh -c 'echo invalid > "$1"' editor"#,
             ],
         );
-        let result = run_in_repo(&cli, |_, _, _| Ok("feat: initial".into()));
+        let result = run_in_repo(
+            &cli,
+            |_, _, _| Ok("feat: initial\n\n- Added a file.".into()),
+        );
         assert!(result.is_err());
         assert_eq!(git(root, &["status", "--porcelain"]), "A  file\n");
         git(
@@ -743,7 +790,11 @@ mod tests {
                 r#"sh -c 'echo "feat: edited" > "$1"' editor"#,
             ],
         );
-        run_in_repo(&cli, |_, _, _| Ok("feat: initial".into())).unwrap();
+        run_in_repo(
+            &cli,
+            |_, _, _| Ok("feat: initial\n\n- Added a file.".into()),
+        )
+        .unwrap();
         assert_eq!(git(root, &["log", "-1", "--format=%s"]), "feat: edited\n");
     }
 }

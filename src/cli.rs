@@ -49,7 +49,7 @@ pub enum Command {
     name = "gcm",
     version = VERSION,
     args_conflicts_with_subcommands = true,
-    about = "Generate a Git commit message with GitHub Copilot and print it to stdout.\n\n\
+    about = "Generate a Git commit subject and a bulleted summary with GitHub Copilot.\n\n\
              Uses staged changes when available. Otherwise, sends working tree changes\n\
              and untracked files. Use -c to commit or -I to review and commit.",
     after_help = "Examples:
@@ -141,7 +141,7 @@ pub struct Cli {
     #[arg(long, conflicts_with = "detailed", help_heading = "Message")]
     pub short: bool,
 
-    /// Include a body explaining the change.
+    /// Explain the reasons and impact in the summary bullets.
     #[arg(long, help_heading = "Message")]
     pub detailed: bool,
 
@@ -184,6 +184,12 @@ pub struct Cli {
     /// Maximum completion tokens, at least 1 (default 400).
     #[arg(long, value_name = "N", allow_negative_numbers = true, value_parser = clap::value_parser!(u32).range(1..), help_heading = "Model")]
     pub max_tokens: Option<u32>,
+}
+
+impl Cli {
+    pub fn bulleted_body(&self, conventional: bool) -> bool {
+        !self.short && (conventional || self.detailed)
+    }
 }
 
 fn commit_type(value: &str) -> Result<String, &'static str> {

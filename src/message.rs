@@ -130,6 +130,54 @@ pub fn validate(message: &str, cli: &crate::Cli, conventional: bool) -> anyhow::
     Ok(())
 }
 
+// Check generated summaries before review. Users can still choose their own
+// body when editing, subject to the explicit --short and --detailed flags.
+pub fn validate_generated(
+    message: &str,
+    cli: &crate::Cli,
+    conventional: bool,
+) -> anyhow::Result<()> {
+    validate(message, cli, conventional)?;
+    if cli.bulleted_body(conventional) && !has_bullet_body(message.trim()) {
+        anyhow::bail!(
+            "expected a subject, one blank line, then one or more changes on separate lines starting with `- `"
+        );
+    }
+    Ok(())
+}
+
+fn has_bullet_body(message: &str) -> bool {
+    let mut lines = message.lines().skip(1);
+    if !lines.next().is_some_and(|line| line.trim().is_empty()) {
+        return false;
+    }
+    let mut has_bullet = false;
+    let mut footers = false;
+    for line in lines {
+        if line.trim().is_empty() {
+            if !has_bullet {
+                return false;
+            }
+            footers = true;
+        } else if footers {
+            let Some((name, value)) = line.split_once(": ") else {
+                return false;
+            };
+            if !(name == "BREAKING CHANGE" || valid_type(name)) || value.trim().is_empty() {
+                return false;
+            }
+        } else if line
+            .strip_prefix("- ")
+            .is_some_and(|text| !text.trim().is_empty())
+        {
+            has_bullet = true;
+        } else {
+            return false;
+        }
+    }
+    has_bullet
+}
+
 #[cfg(test)]
 mod tests {
     use super::{extract, is_conventional};
@@ -162,6 +210,30 @@ mod tests {
         ] {
             assert!(!is_conventional(message), "{message}");
         }
+    }
+
+    #[test]
+    fn generated_summaries_require_bullets_and_allow_footers() {
+        use super::validate_generated;
+        use crate::Cli;
+        use clap::Parser;
+
+        let default = Cli::parse_from(["gcm"]);
+        for text in [
+            "fix: handle empty input",
+            "fix: handle empty input\n\nHandled empty input.",
+            "fix: handle empty input\n\nRefs: #42",
+            "fix: handle empty input\n\n- Added a check.\nExtra prose.",
+            "fix: handle empty input\n\n- ",
+        ] {
+            assert!(validate_generated(text, &default, true).is_err(), "{text}");
+        }
+        let summary = "fix(cli): handle empty input\n\n- Added a check.\n- Covered empty input in tests.\n\nRefs: #42";
+        validate_generated(summary, &default, true).unwrap();
+        let short = Cli::parse_from(["gcm", "--short"]);
+        validate_generated("fix: handle empty input", &short, true).unwrap();
+        assert!(validate_generated(summary, &short, true).is_err());
+        validate_generated("Handle empty input", &default, false).unwrap();
     }
 
     #[test]

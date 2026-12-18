@@ -575,6 +575,25 @@ fn preview_allows_review_of_large_generated_files_without_full_content() {
 }
 
 #[test]
+fn default_prompt_requests_a_bulleted_body_unless_short_or_free_form() {
+    let repo = init_repo();
+    write(repo.path(), "file", "new\n");
+    for args in [&["-p"][..], &["-p", "--detailed"]] {
+        let output = run(repo.path(), args);
+        assert!(output.status.success(), "{}", stderr(&output));
+        let prompt = stdout(&output);
+        assert!(prompt.contains("past-tense verb"));
+        assert!(prompt.contains("navigation\n\n- Restored"));
+        assert!(prompt.contains("3 to 5 bullets"));
+    }
+    for args in [["-p", "--short"], ["-p", "--no-conventional"]] {
+        let output = run(repo.path(), &args);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert!(!stdout(&output).contains("past-tense verb"));
+    }
+}
+
+#[test]
 fn prompt_supports_requested_style_and_branch_context() {
     let repo = init_repo();
     let root = repo.path();
