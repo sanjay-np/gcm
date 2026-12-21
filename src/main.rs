@@ -91,7 +91,7 @@ fn run() -> Result<()> {
         if err.use_stderr() && std::env::args_os().nth(1).as_deref() == Some("login".as_ref()) {
             clap::Error::raw(
                 err.kind(),
-                "Use `gcm login` or `gcm login --with-token`. Supply tokens through stdin or the hidden prompt.\n",
+                "Use `gcm login [--device-code | --with-token]`. Supply tokens through stdin or the hidden prompt.\n",
             )
             .exit();
         }
@@ -337,15 +337,23 @@ impl Session {
         terminal::status("Generating commit message…");
         if self.client.as_ref().is_none_or(|client| client.expired()) {
             let client = copilot::connect(cli.verbose)?;
-            if let Some(limit) = client.model_prompt_limit(&config.model) {
+            if matches!(client, copilot::CopilotClient::Cli(_))
+                && (cli.temperature.is_some() || cli.max_tokens.is_some())
+            {
+                eprintln!(
+                    "Copilot CLI manages sampling and output limits. It ignores --temperature and --max-tokens."
+                );
+            }
+            let model = &config.model;
+            if let Some(limit) = client.model_prompt_limit(model) {
                 if cli.verbose {
-                    eprintln!("Model {} prompt token limit: {limit}", config.model);
+                    eprintln!("Model {model} prompt token limit: {limit}");
                 }
                 budget = Budget::for_model(limit, config);
             }
             self.client = Some(client);
         }
-        let client = self.client.as_ref().unwrap();
+        let client = self.client.as_mut().unwrap();
         if budget != Budget::from_config(config) {
             changes.shrink_diff(budget.max_diff_chars, budget.max_total_chars);
             prompt = build_prompt(repo, config, repo_commits, user_commits, &changes, budget);
@@ -418,10 +426,14 @@ impl Session {
 }
 
 fn report_settings(config: &Config, budget: Budget) {
-    eprintln!(
-        "Model: {} (temperature {}, max tokens {})",
-        config.model, config.temperature, config.max_tokens
-    );
+    if config.copilot_cli {
+        eprintln!("Model: {} (Copilot CLI)", config.model);
+    } else {
+        eprintln!(
+            "Model: {} (temperature {}, max tokens {})",
+            config.model, config.temperature, config.max_tokens
+        );
+    }
     eprintln!(
         "Prompt budget: {} diff chars total ({} per file), {} context chars",
         budget.max_total_chars,

@@ -1,3 +1,5 @@
+pub mod cli;
+
 use std::collections::HashSet;
 use std::env;
 use std::fs;
@@ -19,7 +21,12 @@ const INTEGRATION_ID: &str = "vscode-chat";
 const TOKEN_URL: &str = "https://api.github.com/copilot_internal/v2/token";
 const DEFAULT_API_BASE: &str = "https://api.githubcopilot.com";
 
-pub struct CopilotClient {
+pub enum CopilotClient {
+    Direct(DirectClient),
+    Cli(cli::Client),
+}
+
+pub struct DirectClient {
     cache: Option<Cache>,
     http: Client,
     api_base: String,
@@ -151,18 +158,66 @@ pub fn connect(verbose: bool) -> Result<CopilotClient> {
 }
 
 pub fn connection(verbose: bool, cached: bool) -> Result<CopilotClient> {
-    let (oauth, source) = crate::auth::credentials()?;
-    if verbose {
-        eprintln!("Using Copilot credentials from {source}");
+    match crate::auth::credentials()? {
+        crate::auth::Credential::CopilotCli => {
+            if verbose {
+                eprintln!("Using the GitHub Copilot CLI session");
+            }
+            Ok(CopilotClient::Cli(cli::Client::connect()?))
+        }
+        crate::auth::Credential::Token(oauth, source) => {
+            if verbose {
+                eprintln!("Using Copilot credentials from {source}");
+            }
+            DirectClient::authenticate(&oauth, verbose, cached)
+                .map(CopilotClient::Direct)
+                .with_context(|| format!("Copilot authentication failed using {source}"))
+        }
     }
-    CopilotClient::authenticate(&oauth, verbose, cached)
-        .with_context(|| format!("Copilot authentication failed using {source}"))
 }
 
 impl CopilotClient {
     pub fn expired(&self) -> bool {
-        self.expires_at.is_some_and(|t| t <= now() + 30)
+        matches!(self, Self::Direct(c) if c.expires_at.is_some_and(|t| t <= now() + 30))
     }
+
+    pub fn list_models(&self) -> Result<Vec<String>> {
+        let mut ids: Vec<String> = match self {
+            Self::Direct(c) => c.fetch_models()?.data.into_iter().map(|m| m.id).collect(),
+            Self::Cli(c) => c.models.iter().map(|m| m.id.clone()).collect(),
+        };
+        ids.sort();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    pub fn model_prompt_limit(&self, model: &str) -> Option<u64> {
+        match self {
+            Self::Direct(c) => c.model_prompt_limit(model),
+            Self::Cli(c) => c
+                .models
+                .iter()
+                .find(|m| m.id == model)
+                .and_then(|m| m.capabilities.as_ref()?.limits.as_ref()?.max_prompt_tokens),
+        }
+    }
+
+    pub fn chat(
+        &mut self,
+        model: &str,
+        system: &str,
+        user: &str,
+        temperature: f64,
+        max_tokens: u32,
+    ) -> Result<ChatResponse> {
+        match self {
+            Self::Direct(c) => c.chat(model, system, user, temperature, max_tokens),
+            Self::Cli(c) => c.chat(model, system, user),
+        }
+    }
+}
+
+impl DirectClient {
     fn authenticate(oauth_token: &str, verbose: bool, cached: bool) -> Result<Self> {
         let http = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -226,7 +281,7 @@ impl CopilotClient {
                 );
             }
             bail!(
-                "failed to obtain a Copilot token (HTTP {status}). Check Copilot access or run `gcm login --with-token`."
+                "failed to obtain a Copilot token (HTTP {status}). Check Copilot access or run `gcm login`."
             );
         }
 
@@ -241,7 +296,7 @@ impl CopilotClient {
                 cache.invalidate();
             }
             bail!(
-                "Copilot rejected the session (HTTP 401). Check the active token or run `gcm login --with-token` to replace a saved login"
+                "Copilot rejected the session (HTTP 401). Check the active token or run `gcm login` to replace a saved login"
             );
         }
         Ok(())
@@ -266,14 +321,6 @@ impl CopilotClient {
             .and_then(|response| response.json::<Value>().ok())
             .and_then(|value| value["login"].as_str().map(str::to_owned));
         Ok(account)
-    }
-
-    pub fn list_models(&self) -> Result<Vec<String>> {
-        let models = self.fetch_models()?;
-        let mut ids: Vec<String> = models.data.into_iter().map(|model| model.id).collect();
-        ids.sort();
-        ids.dedup();
-        Ok(ids)
     }
 
     pub fn model_prompt_limit(&self, model: &str) -> Option<u64> {
@@ -552,7 +599,7 @@ mod tests {
 
     #[test]
     fn fine_grained_tokens_are_used_directly_without_an_editor_session() {
-        let client = CopilotClient::authenticate("github_pat_test", false, false).unwrap();
+        let client = DirectClient::authenticate("github_pat_test", false, false).unwrap();
         assert_eq!(client.api_base, DEFAULT_API_BASE);
         assert_eq!(
             client.auth_headers().unwrap()[AUTHORIZATION],

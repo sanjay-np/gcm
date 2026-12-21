@@ -12,11 +12,16 @@ pub const VERSION: &str = match option_env!("GCM_RELEASE_VERSION") {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Sign in to GitHub Copilot for gcm.
+    /// Sign in through GitHub Copilot CLI in your browser.
+    ///
+    /// If Copilot CLI is missing, gcm asks before installing it in an interactive terminal.
     Login {
         /// Read a token from stdin or a hidden terminal prompt.
         #[arg(long)]
         with_token: bool,
+        /// Use a one-time browser code, for example over SSH.
+        #[arg(long, conflicts_with = "with_token")]
+        device_code: bool,
     },
     /// Sign out of gcm locally and clear cached sessions.
     Logout,
@@ -193,15 +198,15 @@ pub struct Cli {
     #[arg(long, help_heading = "Message")]
     pub no_context: bool,
 
-    /// Copilot model to use (default gpt-4o-mini).
+    /// Copilot model (default auto with Copilot CLI, otherwise gpt-4o-mini).
     #[arg(short, long, value_name = "MODEL", value_parser = non_blank, help_heading = "Model")]
     pub model: Option<String>,
 
-    /// Sampling temperature from 0 to 2 (default 0.1).
+    /// Direct API sampling temperature from 0 to 2 (default 0.1).
     #[arg(short, long, value_name = "FLOAT", allow_negative_numbers = true, value_parser = parse_temperature, help_heading = "Model")]
     pub temperature: Option<f64>,
 
-    /// Maximum completion tokens, at least 1 (default 400).
+    /// Direct API maximum completion tokens, at least 1 (default 400).
     #[arg(long, value_name = "N", allow_negative_numbers = true, value_parser = clap::value_parser!(u32).range(1..), help_heading = "Model")]
     pub max_tokens: Option<u32>,
 }

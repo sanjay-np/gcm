@@ -25,18 +25,18 @@ To install from this repository with Rust 1.88 or later, run `cargo install --lo
 
 ## Sign in
 
-Run these commands on each computer. You don't need the Copilot CLI.
+Run `gcm login` in a terminal. If [GitHub Copilot CLI](https://docs.github.com/en/copilot/how-tos/copilot-cli/set-up-copilot-cli/install-copilot-cli) is missing, type **y** to install it and continue signing in. Press **Enter** to cancel. On macOS and Linux, gcm verifies the download and installs it at `~/.local/bin/copilot`.
 
 ```sh
-gcm login        # Follow the sign-in instructions
-gcm auth status  # Check the active account, credential source and Copilot access
+gcm login        # Approve the sign-in in your browser
+gcm auth status  # Check the active account and Copilot access
 ```
 
-If you're signed in only in an editor, `gcm` may need a separate login. Run `gcm login --with-token` and paste a [fine-grained token](https://github.com/settings/personal-access-tokens/new?name=gcm&copilot_requests=write) with **Copilot Requests** set to **Read and write**. The prompt hides your input. `gcm` verifies access before saving the token in your system keyring.
+Over SSH or if the browser doesn't open, run `gcm login --device-code` and enter the one-time code on GitHub. You don't need GitHub CLI (`gh`) or a personal token.
 
-`gcm` checks `COPILOT_GITHUB_TOKEN`, `GITHUB_TOKEN` and `GH_TOKEN` first, then its saved login, the GitHub CLI and `~/.config/github-copilot/`. Run `gcm logout` to clear the local login and cache and stop automatic sign-in. Other apps stay signed in. Environment variables still take priority until you unset them.
+Copilot CLI manages your session and selects a model automatically. Use `gcm models` to see the choices and `--model` to pick one. Run `gcm logout` to disconnect gcm while keeping Copilot CLI signed in.
 
-To enable [browser sign-in](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps#device-flow), set `GCM_GITHUB_CLIENT_ID` to a GitHub OAuth app's public client ID with device flow enabled. Without it, `gcm login` reuses an existing credential or prompts for a token.
+For automation, `COPILOT_GITHUB_TOKEN`, `GITHUB_TOKEN` and `GH_TOKEN` override your login, even after logout. Unset them if `gcm auth status` shows the wrong account. Direct API access also supports `gcm login --with-token`, `--temperature` and `--max-tokens`.
 
 ## Generate your first message
 

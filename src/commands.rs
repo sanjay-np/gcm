@@ -10,7 +10,10 @@ use crate::{
 
 pub fn run(cli: &Cli, command: &Command) -> Result<()> {
     match command {
-        Command::Login { with_token } => auth::login(*with_token),
+        Command::Login {
+            with_token,
+            device_code,
+        } => auth::login(*with_token, *device_code),
         Command::Logout => auth::logout(),
         Command::Auth {
             command: AuthCommand::Status,
@@ -76,13 +79,13 @@ fn doctor(cli: &Cli) -> Result<()> {
         print_output("Outside a Git worktree. Checking global settings.")?;
     }
     let config = Config::load(repo.as_ref().map(|r| r.root.as_path()), cli)?;
-    print_output(&format!(
-        "Configuration OK. Selected model {}",
-        config.model
-    ))?;
     let client = copilot::connection(true, false)?;
+    let model = config.model.as_str();
+    print_output(&format!("Configuration OK. Selected model {model}"))?;
     let models = client.list_models()?;
-    if !models.contains(&config.model) {
+    if !(matches!(client, copilot::CopilotClient::Cli(_)) && model == "auto")
+        && !models.iter().any(|id| id == model)
+    {
         bail!("selected model unavailable. Run `gcm models` and select a listed model");
     }
     print_output("Copilot credentials and model access OK")

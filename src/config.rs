@@ -20,6 +20,8 @@ const DEFAULT_MAX_CONTEXT_CHARS: usize = 100_000;
 #[serde(rename_all = "camelCase")]
 pub struct Config {
     pub model: String,
+    #[serde(skip)]
+    pub copilot_cli: bool,
     pub temperature: f64,
     pub max_tokens: u32,
     pub max_diff_chars: usize,
@@ -34,6 +36,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             model: DEFAULT_MODEL.to_string(),
+            copilot_cli: false,
             temperature: DEFAULT_TEMPERATURE,
             max_tokens: DEFAULT_MAX_TOKENS,
             max_diff_chars: DEFAULT_MAX_DIFF_CHARS,
@@ -63,6 +66,10 @@ struct FileConfig {
 impl Config {
     pub fn load(repo_root: Option<&Path>, cli: &Cli) -> Result<Self> {
         let mut config = Config::default();
+        if crate::auth::uses_copilot_cli() {
+            config.copilot_cli = true;
+            config.model = "auto".into();
+        }
 
         if let Some(dir) = global_config_dir() {
             for name in ["gcm", "commit-message"] {

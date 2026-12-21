@@ -706,7 +706,9 @@ fn auth_commands_work_outside_repositories_and_preserve_other_logins() {
     assert_eq!(missing.status.code(), Some(1));
     assert!(stderr(&missing).contains("gcm login"));
     let no_input = isolated_auth(dir).arg("login").output().unwrap();
-    assert!(stderr(&no_input).contains("--with-token"));
+    assert!(stderr(&no_input).contains("Install GitHub Copilot CLI"));
+    assert!(!stderr(&no_input).contains("[y/N]"));
+    assert!(!dir.join(".local").exists());
 
     let external = ".config/github-copilot/apps.json";
     write(dir, external, "untouched");
@@ -791,4 +793,144 @@ fn auth_input_errors_and_environment_overrides_never_print_secrets() {
         assert!(!stderr(&out).contains("private-marker"));
         assert!(!stdout(&out).contains("private-marker"));
     }
+}
+
+#[cfg(unix)]
+fn fake_copilot(dir: &Path) -> Command {
+    use std::os::unix::fs::PermissionsExt;
+    if !dir.join("bin/copilot").exists() {
+        write(dir, "bin/copilot", include_str!("fixtures/copilot.py"));
+        write(
+            dir,
+            "bin/gh",
+            "#!/bin/sh\ntouch \"$HOME/gh-called\"\nexit 1\n",
+        );
+        for file in ["bin/copilot", "bin/gh"] {
+            fs::set_permissions(dir.join(file), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    let mut cmd = isolated_auth(dir);
+    cmd.env("PATH", format!("{}/bin:/usr/bin:/bin", dir.display()));
+    cmd
+}
+
+#[cfg(unix)]
+#[test]
+fn browser_login_uses_copilot_for_status_models_and_generation() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    write(dir, ".config/gcm/auth-state", "signed-out");
+    let out = fake_copilot(dir)
+        .env("GH_TOKEN", "invalid\nheader")
+        .arg("login")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stderr(&out).contains("$GH_TOKEN still takes priority"));
+    assert!(stdout(&out).contains("@example via GitHub Copilot CLI"));
+    assert_eq!(fs::read_to_string(dir.join("login-args")).unwrap(), "login");
+    assert_eq!(
+        fs::read_to_string(dir.join(".config/gcm/auth-state")).unwrap(),
+        "copilot-cli\n"
+    );
+
+    for (args, expected) in [
+        (&["auth", "status"][..], "@example"),
+        (&["models", "--json"], "sample-model"),
+        (&["doctor"], "Selected model auto"),
+    ] {
+        let out = fake_copilot(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(stdout(&out).contains(expected), "{}", stdout(&out));
+    }
+
+    let repo = dir.join("repo");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q"]);
+    write(&repo, "change.txt", "sample edit\n");
+    write(&repo, "private.txt", "private content\n");
+    git(&repo, &["add", "."]);
+    for model in ["auto", "sample-model"] {
+        let mut command = fake_copilot(dir);
+        command
+            .current_dir(&repo)
+            .args(["--staged", "--exclude", "private.txt"]);
+        if model != "auto" {
+            command
+                .args(["--model", model])
+                .env("EXPECTED_MODEL", model);
+        }
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{}", stderr(&out));
+        assert!(stdout(&out).contains("fix: correct sample edit"));
+        fs::remove_file(dir.join("deleted")).unwrap();
+    }
+    assert!(
+        fake_copilot(dir)
+            .arg("logout")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let out = fake_copilot(dir).args(["auth", "status"]).output().unwrap();
+    assert!(stderr(&out).contains("Not signed in"));
+    assert!(!dir.join("gh-called").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_or_cancelled_browser_login_never_switches_accounts() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    write(dir, ".config/gcm/auth-state", "signed-out");
+    for (name, value) in [
+        ("CANCEL_LOGIN", "1"),
+        ("NO_MODELS", "1"),
+        ("AUTH_KIND", "gh-cli"),
+    ] {
+        let out = fake_copilot(dir)
+            .args(["login", "--device-code"])
+            .env(name, value)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        assert_eq!(
+            fs::read_to_string(dir.join("login-args")).unwrap(),
+            "login --device-code"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join(".config/gcm/auth-state")).unwrap(),
+            "signed-out"
+        );
+        assert!(!dir.join("gh-called").exists());
+    }
+    let conflict = fake_copilot(dir)
+        .args(["login", "--device-code", "--with-token"])
+        .output()
+        .unwrap();
+    assert_eq!(conflict.status.code(), Some(2));
+}
+
+#[cfg(unix)]
+#[test]
+fn login_and_status_find_a_local_install_without_changing_path() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    let mut cmd = fake_copilot(dir);
+    fs::create_dir_all(dir.join(".local/bin")).unwrap();
+    fs::rename(dir.join("bin/copilot"), dir.join(".local/bin/copilot")).unwrap();
+    let result = cmd.args(["login", "--device-code"]).output().unwrap();
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert_eq!(
+        fs::read_to_string(dir.join("login-args")).unwrap(),
+        "login --device-code"
+    );
+    let status = isolated_auth(dir)
+        .env("PATH", "/usr/bin:/bin")
+        .args(["auth", "status"])
+        .output()
+        .unwrap();
+    assert!(status.status.success(), "{}", stderr(&status));
+    assert!(stdout(&status).contains("@example via GitHub Copilot CLI"));
 }

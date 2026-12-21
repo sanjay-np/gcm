@@ -12,10 +12,11 @@ use keyring::Entry;
 use crate::{
     cache::Cache,
     config,
-    copilot::{self, CopilotClient},
+    copilot::{self, DirectClient},
     print_output,
 };
 
+const COPILOT_CLI: &str = "GitHub Copilot CLI";
 const SAVED: &str = "gcm system keyring";
 const NO_LOGIN: &str = "Not signed in. Run `gcm login`.";
 const TOKEN_URL: &str =
@@ -29,6 +30,7 @@ const KEYRING_ERROR: &str =
 enum Mode {
     Automatic,
     Saved,
+    CopilotCli,
     SignedOut,
 }
 
@@ -42,6 +44,7 @@ fn state_path() -> Result<PathBuf> {
 fn mode(path: &Path) -> Result<Mode> {
     match fs::read_to_string(path) {
         Ok(value) => match value.trim() {
+            "copilot-cli" => Ok(Mode::CopilotCli),
             "keyring" => Ok(Mode::Saved),
             "signed-out" => Ok(Mode::SignedOut),
             _ => bail!("unrecognized gcm login state at {}", path.display()),
@@ -55,6 +58,7 @@ fn write_mode(path: &Path, mode: Mode) -> Result<()> {
     let dir = path.parent().context("invalid login state path")?;
     let value = match mode {
         Mode::Saved => "keyring",
+        Mode::CopilotCli => "copilot-cli",
         Mode::SignedOut => "signed-out",
         Mode::Automatic => {
             if let Err(err) = fs::remove_file(path)
@@ -86,14 +90,32 @@ fn environment() -> Option<(String, String)> {
         })
 }
 
-pub fn credentials() -> Result<(String, String)> {
-    if let Some(credential) = environment() {
-        return Ok(credential);
+pub enum Credential {
+    Token(String, String),
+    CopilotCli,
+}
+
+// Offline commands only need the local selection, never a login or keyring lookup.
+pub fn uses_copilot_cli() -> bool {
+    environment().is_none()
+        && matches!(
+            state_path().and_then(|path| mode(&path)),
+            Ok(Mode::CopilotCli)
+        )
+}
+
+pub fn credentials() -> Result<Credential> {
+    if let Some((token, source)) = environment() {
+        return Ok(Credential::Token(token, source));
     }
     match mode(&state_path()?)? {
         Mode::SignedOut => bail!(NO_LOGIN),
-        Mode::Saved => Ok((read_saved(&entry()?)?, SAVED.into())),
-        Mode::Automatic => copilot::external_credentials()?.context(NO_LOGIN),
+        Mode::CopilotCli => Ok(Credential::CopilotCli),
+        Mode::Saved => Ok(Credential::Token(read_saved(&entry()?)?, SAVED.into())),
+        Mode::Automatic => {
+            let (token, source) = copilot::external_credentials()?.context(NO_LOGIN)?;
+            Ok(Credential::Token(token, source))
+        }
     }
 }
 
@@ -106,7 +128,7 @@ fn read_saved(key: &Entry) -> Result<String> {
 }
 
 fn verify(token: &str, source: &str) -> Result<Option<String>> {
-    CopilotClient::verify(token)
+    DirectClient::verify(token)
         .with_context(|| format!("could not verify Copilot access using {source}"))
 }
 
@@ -121,22 +143,19 @@ fn report(account: Option<String>, source: &str) -> Result<()> {
 }
 
 pub fn status() -> Result<()> {
-    let (token, source) = credentials()?;
-    report(verify(&token, &source)?, &source)
+    match credentials()? {
+        Credential::Token(token, source) => report(verify(&token, &source)?, &source),
+        Credential::CopilotCli => report(copilot::cli::Client::connect()?.account, COPILOT_CLI),
+    }
 }
 
-fn token_input(with_token: bool) -> Result<String> {
+fn token_input() -> Result<String> {
     let token = if io::stdin().is_terminal() {
         eprintln!(
             "Create a fine-grained token for your personal account with Copilot Requests (write).\n{TOKEN_URL}"
         );
         rpassword::prompt_password("Paste your GitHub token (hidden): ")?
     } else {
-        if !with_token {
-            bail!(
-                "For non-interactive login, pipe a token to `gcm login --with-token` or set COPILOT_GITHUB_TOKEN"
-            );
-        }
         let mut buffer = String::new();
         io::stdin()
             .take(16385)
@@ -170,61 +189,47 @@ fn save(
     Ok(account)
 }
 
-pub fn login(with_token: bool) -> Result<()> {
+pub fn login(with_token: bool, device_code: bool) -> Result<()> {
     let path = state_path()?;
-    let id = device::client_id();
-    if !with_token {
-        if let Some((token, source)) = environment() {
-            return report(verify(&token, &source)?, &source);
+    let previous = mode(&path)?;
+    let (account, source) = if !with_token && copilot::cli::login(device_code)? {
+        // Keep Copilot in charge of storing and refreshing its own credential.
+        // Never switch away from the old login before the new one is verified.
+        let client = copilot::cli::Client::connect()?;
+        if previous == Mode::Saved {
+            remove_saved(&entry()?)?;
         }
-        // Reuse a working sign-in without copying another program's token.
-        let previous = mode(&path)?;
-        let existing = if id.is_some() {
-            None
-        } else if previous == Mode::Saved {
-            match read_saved(&entry()?) {
-                Ok(token) => Some((token, SAVED.into())),
-                Err(err) if io::stdin().is_terminal() => {
-                    eprintln!("{err:#}");
-                    None
-                }
-                Err(err) => return Err(err),
-            }
+        write_mode(&path, Mode::CopilotCli)?;
+        (client.account, COPILOT_CLI)
+    } else {
+        let token = if with_token {
+            token_input()?
+        } else if let Some(id) = device::client_id() {
+            device::authorize(&id)?
         } else {
-            copilot::external_credentials()?
+            bail!(copilot::cli::INSTALL);
         };
-        if let Some((token, source)) = existing {
-            match verify(&token, &source) {
-                Ok(account) => {
-                    if previous == Mode::SignedOut {
-                        write_mode(&path, Mode::Automatic)?;
-                    }
-                    return report(account, &source);
-                }
-                Err(err) if io::stdin().is_terminal() => eprintln!("{err:#}"),
-                Err(err) => return Err(err),
-            }
-        }
-    }
-    let token = match id {
-        Some(id) if !with_token => device::authorize(&id)?,
-        _ => token_input(with_token)?,
+        let account = save(&path, &entry()?, &token, |token| {
+            verify(token, "the supplied credential")
+        })?;
+        (account, SAVED)
     };
-    let account = save(&path, &entry()?, &token, |token| {
-        verify(token, "the supplied credential")
-    })?;
-    if let Some((_, source)) = environment() {
-        eprintln!("Saved the login. {source} still takes priority until you unset it.");
+    if let Some((_, variable)) = environment() {
+        eprintln!("Saved the login. {variable} still takes priority until you unset it.");
     }
-    report(account, SAVED)
+    report(account, source)
+}
+
+fn remove_saved(key: &Entry) -> Result<()> {
+    match key.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(_) => bail!("cannot remove gcm's login. Unlock the system keyring and try again"),
+    }
 }
 
 fn sign_out(path: &Path, key: Option<&Entry>) -> Result<()> {
     if let Some(key) = key {
-        match key.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => {}
-            Err(_) => bail!("cannot remove gcm's login. Unlock the system keyring and try again"),
-        }
+        remove_saved(key)?;
     }
     write_mode(path, Mode::SignedOut)
 }
